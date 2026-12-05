@@ -277,16 +277,19 @@ pub(crate) fn command_input(app: &VectorcraftApp) -> CommandInput {
     input.gate(CommandGate::new(gate_state(app), gate_open))
 }
 
-/// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, and whether the app
-/// presents.
-fn gate_state(app: &VectorcraftApp) -> (bool, bool) {
-    (app.file_dialog_open() || recording_shortcut(app), app.ui.screen_mode == 3)
+/// What the commands' gate reads: whether a file dialog is open or a shortcut is being recorded, whether the app
+/// presents, and whether the Type tool edits text.
+fn gate_state(app: &VectorcraftApp) -> (bool, bool, bool) {
+    (app.file_dialog_open() || recording_shortcut(app), app.ui.screen_mode == 3, app.session.tool_wants_text())
 }
 
-/// Whether `command` may run now: nothing while a file dialog is open or a shortcut is being recorded, and only
-/// Presentation Mode's own toggle while presenting.
-fn gate_open(&(blocked, presenting): &(bool, bool), command: &CommandRef) -> bool {
-    !blocked && (!presenting || command.id == "view.presentation")
+/// Whether `command` may run now: nothing while a file dialog is open or a shortcut is being recorded, only
+/// Presentation Mode's own toggle while presenting, and neither panels toggle while the Type tool edits text, where
+/// Tab types a tab. Workaround for craft-libs#4783: the framework also sends the Tab the Type tool keeps to the panels
+/// toggle. The craft-libs pin bump that includes #4783 removes the third rule.
+fn gate_open(&(blocked, presenting, typing): &(bool, bool, bool), command: &CommandRef) -> bool {
+    let panels_toggle = matches!(ChromeCommand::from_ref(command), Some(ChromeCommand::TogglePanels | ChromeCommand::TogglePanelsKeepTools));
+    !blocked && (!presenting || command.id == "view.presentation") && !(typing && panels_toggle)
 }
 
 /// [`gate_open`] for `command` in the app's state now.
@@ -477,7 +480,10 @@ fn build_catalog(app: &VectorcraftApp, listed: &Listed, plays: &[(String, craft:
         Ok(catalog) => {
             // While a text field has the keys no shortcut runs, as in production; the text-editing chords still edit it,
             // and the Type tool's commands run while it types.
-            let catalog = catalog.typing_rule(TypingRule::AllWait);
+            // The document canvas also defaults to Cmd+0, but its Fit on Screen stops at actual size.
+            // Leave that chord to VectorCraft's Fit Artboard in Window.
+            let fit_on_screen = CommandRef::from(craft::ui::canvas::ViewCommands::FitOnScreen);
+            let catalog = catalog.typing_rule(TypingRule::AllWait).replace_defaults(fit_on_screen.id, Vec::new());
             let catalog = linked_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys));
             let catalog = UNROUTED.iter().fold(catalog, |catalog, id| catalog.replace_defaults(id.as_str(), Vec::new()));
             Some(type_keys.into_iter().fold(catalog, |catalog, (id, keys)| catalog.replace_defaults(id, keys)))
