@@ -46,6 +46,7 @@ pub mod script_console;
 pub mod separations;
 pub mod stroke;
 pub mod svg_interactivity;
+pub mod swatch_strip;
 pub mod swatches;
 pub mod symbols;
 pub mod tabs;
@@ -128,8 +129,8 @@ pub(crate) fn corner_length(c: &LiveCorners, k: usize) -> f64 {
 }
 
 /// What a corner field edits, as its edit target: the active document's uid, how many times
-/// File › Revert and Undo or Redo replaced its content (after which a node id can name another
-/// object), the selected objects in id order, and `corners`, the corners the field sets (a picked
+/// File › Revert, Undo or Redo and other rollbacks (`DocState::rollbacks`) replaced its content
+/// (after which a node id can name another object), the selected objects in id order, and `corners`, the corners the field sets (a picked
 /// corner as its [`CornerPlace`]). A field drops a value typed and not yet committed when this
 /// changes, even where the new corners have the same radius, and keeps it when the same objects
 /// are selected in another order. Rounding a corner replaces its anchors without changing the
@@ -142,7 +143,7 @@ pub(crate) fn corner_target(app: &VectorcraftApp, corners: impl Hash) -> u64 {
         .map(|st| {
             let mut objects = st.selection.objects.to_vec();
             objects.sort_unstable();
-            (st.uid, st.reverts, st.history_restores, objects)
+            (st.uid, st.reverts, st.history_restores, st.rollbacks, objects)
         })
         .hash(&mut hasher);
     corners.hash(&mut hasher);
@@ -568,6 +569,7 @@ pub(crate) fn set_part_hidden(app: &mut VectorcraftApp, key: &'static str, on: b
 pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     match id {
         "swatches" => swatches::show(app, ui),
+        swatch_strip::ID => swatch_strip::show(app, ui),
         "color" => color::show(app, ui),
         "colorGuide" => color_guide::show(app, ui),
         "stroke" => stroke::show(app, ui),
@@ -801,24 +803,113 @@ pub(crate) fn apply_click(app: &mut VectorcraftApp, ui: &Ui, mut params: Value) 
 /// Fill and stroke as the proxies show them ([`vectorcraft_engine::Session::proxy_paints`]: the
 /// Appearance panel's active item for the proxy of its kind, else the first selected object's, a
 /// group's first painted object's, else the defaults for new art).
+/// Cached while the app has its interface context, per [`PaintInputs`].
 pub(crate) fn current_paints(app: &VectorcraftApp) -> (Paint, Paint) {
-    app.session.proxy_paints()
+    let Some(ctx) = &app.ui_ctx else { return app.session.proxy_paints() };
+    if app.session.active().is_none() {
+        return app.session.proxy_paints();
+    }
+    match pstate::<Option<Arc<(PaintInputs, (Paint, Paint))>>>(ctx, "proxy-paints") {
+        Some(c) if c.0.same(app, true) => c.1.clone(),
+        _ => {
+            #[cfg(test)]
+            PROXY_PAINT_WALKS.set(PROXY_PAINT_WALKS.get() + 1);
+            let paints = app.session.proxy_paints();
+            if let Some(inputs) = PaintInputs::of(app) {
+                set_pstate(ctx, "proxy-paints", Some(Arc::new((inputs, paints.clone()))));
+            }
+            paints
+        }
+    }
+}
+
+/// What the proxies' fill and stroke and the mixed marks are read from: the document and its
+/// revision, the selection, the Appearance panel's active item, whether the active tool paints with
+/// the proxies' colors, the picked gradient mesh points (picking points changes no revision) and the
+/// defaults for new art. Every proxy, panel and menu reads them several times a frame, so the walks
+/// of the selection are kept while these stay the same.
+pub(crate) struct PaintInputs {
+    uid: u64,
+    revision: u64,
+    /// The selected objects, the targeted object, and the symbol instance object or Objects on Path
+    /// member chosen in them; selected anchors and segments do not change the paints.
+    selection: (Vec<NodeId>, Option<NodeId>, Option<vectorcraft_doc::SymbolPart>, Option<NodeId>),
+    item: Option<usize>,
+    tool: (bool, bool),
+    /// Whether a selected object is a gradient mesh or could hold one, which the document revision
+    /// and the selection settle.
+    may_hold_mesh: bool,
+    mesh_points: Option<Value>,
+    defaults: (Paint, Paint),
+}
+
+impl PaintInputs {
+    /// The inputs of the active document; `None` without one.
+    fn of(app: &VectorcraftApp) -> Option<Self> {
+        let s = &app.session;
+        let st = s.active()?;
+        let may_hold_mesh =
+            st.selection.subjects().iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_)) || n.is_container()));
+        Some(Self {
+            uid: st.uid,
+            revision: st.revision,
+            selection: (st.selection.objects.clone(), st.selection.target, st.selection.symbol_part.clone(), st.selection.on_path_member),
+            item: s.appearance_item(),
+            tool: (s.tool_paints(false), s.tool_paints(true)),
+            may_hold_mesh,
+            mesh_points: mesh_picks(app, may_hold_mesh),
+            defaults: (s.paint.fill.clone(), s.paint.stroke.clone()),
+        })
+    }
+
+    /// Whether the app's active document still has these inputs, the defaults for new art left out
+    /// unless `defaults`. Nothing is copied.
+    fn same(&self, app: &VectorcraftApp, defaults: bool) -> bool {
+        let s = &app.session;
+        let Some(st) = s.active() else { return false };
+        self.uid == st.uid
+            && self.revision == st.revision
+            && self.item == s.appearance_item()
+            && self.tool == (s.tool_paints(false), s.tool_paints(true))
+            && self.selection.0 == st.selection.objects
+            && self.selection.1 == st.selection.target
+            && self.selection.2 == st.selection.symbol_part
+            && self.selection.3 == st.selection.on_path_member
+            && (!defaults || (self.defaults.0 == s.paint.fill && self.defaults.1 == s.paint.stroke))
+            // The revision and selection match, so `may_hold_mesh` still holds.
+            && self.mesh_points == mesh_picks(app, self.may_hold_mesh)
+    }
+}
+
+/// The active tool's picked gradient mesh points (its `meshPoints` option); `None` for a tool that
+/// picks none or unless `may_hold_mesh`, when the options are not read.
+fn mesh_picks(app: &VectorcraftApp, may_hold_mesh: bool) -> Option<Value> {
+    let s = &app.session;
+    if !may_hold_mesh || !vectorcraft_engine::Session::picks_mesh_points(s.tool_id()) {
+        return None;
+    }
+    s.tool_options().get("meshPoints").cloned()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`current_paints`] walked the selection on this thread.
+    pub(crate) static PROXY_PAINT_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether the selected objects' fills and strokes differ (the proxies show "?"), cached per
-/// document revision, Appearance panel item and picked gradient mesh points (picking points
-/// changes no revision).
+/// [`PaintInputs`] other than the defaults for new art.
 pub(crate) fn mixed_paints(app: &VectorcraftApp, ctx: &egui::Context) -> (bool, bool) {
-    type Key = (u64, u64, Option<usize>, Vec<(NodeId, Vec<usize>)>, (bool, bool));
-    let Some(st) = app.session.active() else { return (false, false) };
-    // Whether the proxies show the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) too.
-    let tool = (app.session.tool_paints(false), app.session.tool_paints(true));
-    let key: Key = (st.uid, st.revision, app.session.appearance_item(), app.session.fill_mesh_points(), tool);
-    match pstate::<Option<(Key, (bool, bool))>>(ctx, "proxy-mixed") {
-        Some((k, mixed)) if k == key => mixed,
+    if app.session.active().is_none() {
+        return (false, false);
+    }
+    match pstate::<Option<Arc<(PaintInputs, (bool, bool))>>>(ctx, "proxy-mixed") {
+        Some(c) if c.0.same(app, false) => c.1,
         _ => {
             let mixed = walk_mixed_paints(app);
-            set_pstate(ctx, "proxy-mixed", Some((key, mixed)));
+            if let Some(inputs) = PaintInputs::of(app) {
+                set_pstate(ctx, "proxy-mixed", Some(Arc::new((inputs, mixed))));
+            }
             mixed
         }
     }
@@ -899,11 +990,12 @@ pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMo
     Some(picked.unwrap_or((n.opacity, n.blend)))
 }
 
-/// The objects a selection field edits, as a field's edit target: the document with how many times File › Revert and
-/// Undo or Redo replaced its content (after which a node id can name another object), the selected objects (or the
-/// object targeted in the Layers panel) in id order, and the selected symbol part. A field with an unfinished value
-/// drops it when these change, and keeps it when the same objects are selected in another order.
-pub(crate) type SelectionTarget = (Option<(u64, u64, u64)>, Vec<NodeId>, Option<(NodeId, Vec<u32>)>);
+/// The objects a selection field edits, as a field's edit target: the document with how many times File › Revert,
+/// Undo or Redo and other rollbacks (`DocState::rollbacks`) replaced its content (after which a node id can name
+/// another object), the selected objects (or the object targeted in the Layers panel) in id order, and the selected
+/// symbol part. A field with an unfinished value drops it when these change, and keeps it when the same objects are
+/// selected in another order.
+pub(crate) type SelectionTarget = (Option<(u64, u64, u64, u64)>, Vec<NodeId>, Option<(NodeId, Vec<u32>)>);
 
 /// The [`SelectionTarget`] of the active document.
 pub(crate) fn selection_target(app: &VectorcraftApp) -> SelectionTarget {
@@ -911,7 +1003,7 @@ pub(crate) fn selection_target(app: &VectorcraftApp) -> SelectionTarget {
     let part = st.selection.symbol_part.as_ref().map(|p| (p.instance, p.path.clone()));
     let mut subjects = st.selection.subjects().to_vec();
     subjects.sort_unstable();
-    (Some((st.uid, st.reverts, st.history_restores)), subjects, part)
+    (Some((st.uid, st.reverts, st.history_restores, st.rollbacks)), subjects, part)
 }
 
 /// What the Transparency panel's and the Control bar's Opacity fields edit, as their edit target: the
@@ -1264,15 +1356,6 @@ pub(crate) fn whole_steps(range: std::ops::RangeInclusive<f64>) -> ChannelRule {
     rule
 }
 
-/// An opacity stored as an f32 fraction (0 to 1), as the percent an Opacity field shows: the whole percent when it
-/// stores as the same f32, so that an arrow key steps on from it, and the exact percent otherwise. 51 % stores as
-/// 0.51f32, which reads back as 50.999999 %; an Up press from there would step to 51 % again.
-pub(crate) fn shown_percent(fraction: f32) -> f64 {
-    let percent = f64::from(fraction) * 100.0;
-    let whole = percent.round();
-    if (whole / 100.0) as f32 == fraction { whole } else { percent }
-}
-
 /// A section of a panel or dialog under its heading in label text: the reference app's section headings are regular
 /// weight, not bold.
 pub(crate) fn section<'a>(title: impl Into<Label>) -> Section<'a> {
@@ -1345,6 +1428,35 @@ mod tests {
         app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
         panel_menu_states(&app, &mut states);
         assert_eq!(walks(), start + 2, "an edit is walked again");
+    }
+
+    /// The proxies, panels and menus read the shown fill and stroke many times a frame; the
+    /// selection is walked once while nothing they depend on changes.
+    #[test]
+    fn proxy_paints_walk_the_selection_once_per_change() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        for x in [10, 60, 110] {
+            app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        let walks = || PROXY_PAINT_WALKS.get();
+        let start = walks();
+        let first = current_paints(&app);
+        for _ in 0..5 {
+            assert_eq!(current_paints(&app), first);
+            mixed_paints(&app, &ctx);
+        }
+        assert_eq!(walks(), start + 1, "five panel passes walk the selection once");
+        app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+        assert_eq!(current_paints(&app).0.color().map(|c| c.to_hex()), Some("#ff0000".into()), "an edit shows at once");
+        assert_eq!(walks(), start + 2, "an edit is walked again");
+        app.run("select.none", json!({})).unwrap();
+        current_paints(&app);
+        app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+        assert_eq!(current_paints(&app).0.color().map(|c| c.to_hex()), Some("#00ff00".into()), "a new default shows at once");
     }
 
     #[test]

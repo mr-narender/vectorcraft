@@ -1230,7 +1230,10 @@ pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlReques
         }
         other => return other,
     };
-    hide_in_reply(app, &mut reply, &req.params, before);
+    // `agent.folders` names the request's own roots, which it may use whole.
+    if method != "agent.folders" {
+        hide_in_reply(app, &mut reply, &req.params, before);
+    }
     Reply::Done(reply)
 }
 
@@ -1479,6 +1482,14 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         }
         "engine.commands" => ok(all_commands(app)),
         "document.inspect" => wrap(app.run("document.inspect", p.clone())),
+        // Each request runs confined to the window's automation roots ([`VectorcraftApp::run_control`]).
+        #[cfg(not(target_arch = "wasm32"))]
+        "agent.folders" => {
+            if !p.is_null() && !p.as_object().is_some_and(|fields| fields.is_empty()) {
+                return err("`agent.folders` takes no parameters");
+            }
+            ok(crate::agents::folders(vectorcraft_engine::file_access::current().as_deref()))
+        }
         "ui.inspect" => ok(inspect(app, ctx)),
         "ui.docking" => ok(crate::panel_docking::inspect(app, ctx)),
         // A request that stops with a panic quoting the status text, after clearing the Color Guide's
@@ -1521,12 +1532,14 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // Preferences takes a request that names it, or the top dialog while no hosted dialog is open
             // over it.
             let top = p.get("dialog").is_none_or(|d| d.is_null() || d == "top");
-            if crate::prefs_dialog::is_open(app) && (p["dialog"] == "preferences" || (top && dialogs.with(|host| host.stack().is_empty()))) {
+            if crate::prefs_dialog::is_open(app)
+                && (p["dialog"] == "preferences" || (top && dialogs.with(|host| craft::automation::dialogs::open_ids(host).is_empty())))
+            {
                 return wrap(preferences_method(app, method, p));
             }
             // The Simplify and Smooth sliders are the app's own strip over the canvas, not hosted dialogs: they take a
             // request that names them, or the top dialog while no hosted dialog is open.
-            let hosted_open = dialogs.with(|host| !host.stack().is_empty());
+            let hosted_open = dialogs.with(|host| !craft::automation::dialogs::open_ids(host).is_empty());
             if let Some(r) = crate::dialogs::simplify_slider::dialog_method(app, method, p, hosted_open) {
                 return wrap(r);
             }
@@ -1570,9 +1583,17 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 // The answer goes to the dialog the fields went to, even when setting them opens another over it.
                 if answer.is_some()
                     && params["dialog"] == "top"
-                    && let Some(top) = host.open_dialogs().last()
+                    && let Some(top) = craft::automation::dialogs::open_ids(host).last()
                 {
-                    params["dialog"] = json!(top.id.value().to_string());
+                    params["dialog"] = json!(top.value().to_string());
+                }
+                // The framework refuses that answer while a dialog over it closes with the app's accepted answer, so
+                // the fields stay as they are too.
+                if answer.is_some()
+                    && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)
+                    && craft::automation::dialogs::closing_over(host, id)
+                {
+                    return Some(wrap(Err("a dialog over it closes with the app's accepted answer at the next pass".to_owned())));
                 }
                 if method == "ui.dialog.set"
                     && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)

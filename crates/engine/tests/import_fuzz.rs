@@ -4,7 +4,8 @@
 //! must load as an error or as a document that then renders and exports, without a panic; nor may
 //! bitmaps, PDF and text pasted from other apps, nor EMF and WMF pictures (damaged files, records
 //! of every kind with random contents) opened, placed or pasted, nor PICT pictures (damaged files,
-//! opcodes with random contents) opened or placed, nor EPS and PostScript files
+//! opcodes with random contents) opened or placed, nor binary CGM files (damaged files, elements
+//! with random contents) opened or placed, nor EPS and PostScript files
 //! (damaged ones, hostile programs) read by the PostScript interpreter, nor the editing data of
 //! Illustrator EPS and `.ai` files (the layers they carry, damaged or hostile), nor the widths a
 //! `.ai`'s PDF part gives its fonts' characters (hostile font dictionaries), nor Affinity documents
@@ -372,6 +373,42 @@ proptest! {
             let _ = no_panic(s.execute("file.place", &p));
         });
         prop_assert!(r.is_ok(), "CDR package placement panicked: {:?}", r.err());
+    }
+
+    #[test]
+    fn cdr_mutated_bitmaps_open_and_place_without_panicking(
+        model in 0usize..6,
+        alpha: bool,
+        cut in 64usize..4096,
+        edits in prop::collection::vec((0usize..4096, any::<u8>()), 0..24),
+    ) {
+        use craft_cdr::synth::{self, Bitmap, V, chunk};
+        // Gray, RGB, CMYK, 1-bit, indexed and Lab bitmaps, shown twice, once inside a container.
+        let (m, bpp, bytes_per_row) = [(5u32, 8u32, 3usize), (1, 24, 9), (3, 32, 12), (6, 1, 1), (10, 8, 3), (11, 24, 9)][model];
+        let palette = if m == 10 { vec![[10, 20, 30], [40, 50, 60]] } else { vec![] };
+        let rows = vec![(0..bytes_per_row as u8).collect(), (0..bytes_per_row as u8).rev().collect()];
+        let color = Bitmap { model: m, bpp, width: 3, height: 2, palette, rows };
+        let mask = Bitmap { model: 99, bpp: 8, width: 3, height: 2, palette: vec![], rows: vec![vec![0, 128, 255], vec![255, 128, 0]] };
+        let v = V(1300);
+        let shown = || synth::bitmap_object(v, 1, (0.0, 20.0), (30.0, 0.0), None);
+        let container = synth::object(v, 1, &[(30, v.rect(40.0, 40.0, 0.0)), synth::container(0x77)], None);
+        let body = vec![
+            chunk(b"vrsn", 1300u16.to_le_bytes().to_vec()),
+            synth::list(b"bmpt", vec![synth::bmp(v, 1, &color, alpha.then_some(&mask)), synth::clpt(vec![(0x77, vec![shown()])])]),
+            synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", vec![shown(), container])]),
+        ];
+        let mut bytes = synth::riff(1300, &body);
+        let n = bytes.len();
+        for (at, b) in edits { bytes[at % n] = b; }
+        bytes.truncate(cut);
+        survive("CDR drawing with bitmaps", || vectorcraft_engine::cmd::fileio::load("x.cdr", &bytes).ok().map(|l| l.doc))?;
+        let r = catch_quiet(|| {
+            let mut s = vectorcraft_engine::Session::new();
+            s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
+            let p = json!({"name":"x.cdr", "dataBase64":vectorcraft_format::base64_encode(&bytes)});
+            let _ = no_panic(s.execute("file.place", &p));
+        });
+        prop_assert!(r.is_ok(), "placing a CDR drawing with bitmaps panicked: {:?}", r.err());
     }
 
     #[test]
@@ -4155,6 +4192,117 @@ proptest! {
     #[test]
     fn random_pict_opcodes_never_panic(ops in prop::collection::vec((prop::sample::select(PICT_OPS.to_vec()), arb_body()), 0..32)) {
         survive_metafile("PICT opcodes", "x.pct", &pict_of(&ops))?;
+    }
+}
+
+// ---------- Binary CGM files: opened and placed ----------
+
+/// One CGM element, in the long form past 30 bytes, padded to an even length.
+fn cgm_el(class: u16, id: u16, data: &[u8]) -> Vec<u8> {
+    let mut b = Vec::new();
+    if data.len() < 31 {
+        b.extend(((class << 12) | (id << 5) | data.len() as u16).to_be_bytes());
+    } else {
+        b.extend(((class << 12) | (id << 5) | 31).to_be_bytes());
+        b.extend((data.len() as u16).to_be_bytes());
+    }
+    b.extend(data);
+    if data.len() % 2 == 1 {
+        b.push(0);
+    }
+    b
+}
+
+/// A metafile of one picture holding `body`.
+fn cgm_of(body: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+    let mut b = cgm_el(0, 1, b"\x01x");
+    b.extend(cgm_el(1, 1, &be16(&[3])));
+    b.extend(cgm_el(1, 13, b"\x09Helvetica"));
+    b.extend(cgm_el(0, 3, b"\x01p"));
+    b.extend(cgm_el(2, 6, &be16(&[0, 0, 1000, 500])));
+    b.extend(cgm_el(0, 4, &[]));
+    for (class, id, data) in body {
+        b.extend(cgm_el(*class, *id, data));
+    }
+    b.extend(cgm_el(0, 5, &[]));
+    b.extend(cgm_el(0, 2, &[]));
+    b
+}
+
+/// A picture with lines, shapes, arcs, a figure, markers, text, a cell array and a clip.
+fn cgm_sample() -> Vec<u8> {
+    cgm_of(&[
+        (5, 34, vec![8, 10, 20, 30, 40, 50, 60]),
+        (5, 3, be16(&[3])),
+        (5, 2, be16(&[2])),
+        (4, 1, be16(&[0, 0, 100, 100, 200, 0])),
+        (4, 2, be16(&[0, 10, 50, 10, 60, 10, 90, 10])),
+        (5, 22, be16(&[1])),
+        (5, 30, be16(&[1])),
+        (4, 7, be16(&[300, 0, 400, 0, 350, 80])),
+        (4, 8, be16(&[0, 200, 1, 100, 200, 1, 100, 300, 3])),
+        (4, 11, be16(&[500, 0, 600, 100])),
+        (4, 12, be16(&[700, 100, 50])),
+        (4, 14, be16(&[800, 0, 850, 50, 900, 0, 0])),
+        (4, 16, be16(&[100, 400, 1, 0, 0, 1, 50, 1])),
+        (4, 19, be16(&[300, 400, 350, 400, 300, 420, 1, 0, 0, 1, 0])),
+        (4, 26, be16(&[2, 0, 0, 10, 20, 30, 20, 40, 0])),
+        (0, 8, vec![]),
+        (4, 1, be16(&[500, 300, 600, 300])),
+        (4, 15, be16(&[600, 350, 0, -1, 0, 1, 50])),
+        (3, 10, vec![]),
+        (0, 9, vec![]),
+        (5, 6, be16(&[3])),
+        (4, 3, be16(&[900, 400, 950, 450])),
+        (3, 5, be16(&[0, 0, 500, 250])),
+        (5, 15, be16(&[40])),
+        (4, 4, [be16(&[100, 100, 0]), b"\x03abc".to_vec()].concat()),
+        (4, 6, [be16(&[1]), b"\x02de".to_vec()].concat()),
+        (4, 9, [be16(&[0, 0, 200, 100, 200, 0, 2, 2, 4, 1]), vec![0x12, 0, 0x34, 0]].concat()),
+    ])
+}
+
+/// The sample the mutations start from opens with art, type and an image.
+#[test]
+fn the_cgm_sample_opens() {
+    let l = vectorcraft_engine::cmd::fileio::load("x.cgm", &cgm_sample()).unwrap();
+    assert_eq!(l.format.id, "cgm");
+    let (mut paths, mut images, mut texts) = (0, 0, 0);
+    l.doc.walk(|n| match n.kind {
+        vectorcraft_doc::NodeKind::Path { .. } => paths += 1,
+        vectorcraft_doc::NodeKind::Image(_) => images += 1,
+        vectorcraft_doc::NodeKind::Text(_) => texts += 1,
+        _ => {}
+    });
+    assert!(paths > 10 && images == 1 && texts == 1, "{paths} paths, {images} images, {texts} texts, warnings {:?}", l.warnings);
+}
+
+/// CGM elements VectorCraft reads, and some it skips: the class in the high byte, the id in the
+/// low one.
+const CGM_ELEMENTS: [u16; 44] = [
+    0x0008, 0x0009, 0x0103, 0x0104, 0x0105, 0x0107, 0x010A, 0x010C, 0x010D, 0x0113, 0x0201, 0x0202, 0x0203, 0x0207, 0x0301, 0x0302, 0x0305, 0x0306,
+    0x030A, 0x0401, 0x0402, 0x0403, 0x0404, 0x0405, 0x0406, 0x0407, 0x0408, 0x0409, 0x040B, 0x040C, 0x040D, 0x040F, 0x0411, 0x0412, 0x0414, 0x0418,
+    0x041A, 0x0503, 0x0504, 0x050F, 0x0510, 0x0512, 0x0522, 0x0801,
+];
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn mutated_cgm_pictures_never_panic(cut in 0usize..4096, edits in prop::collection::vec((0usize..4096, any::<u8>()), 0..16)) {
+        let mut bytes = cgm_sample();
+        let n = bytes.len();
+        for &(at, b) in &edits {
+            bytes[at % n] = b;
+        }
+        bytes.truncate(cut);
+        survive_metafile("mutated CGM", "x.cgm", &bytes)?;
+    }
+
+    #[test]
+    fn random_cgm_elements_never_panic(els in prop::collection::vec((prop::sample::select(CGM_ELEMENTS.to_vec()), arb_body()), 0..32)) {
+        let body: Vec<(u16, u16, Vec<u8>)> = els.into_iter().map(|(e, d)| (e >> 8, e & 0xFF, d)).collect();
+        survive_metafile("CGM elements", "x.cgm", &cgm_of(&body))?;
     }
 }
 
