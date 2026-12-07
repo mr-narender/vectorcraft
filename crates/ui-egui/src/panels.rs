@@ -39,6 +39,7 @@ pub mod opentype;
 pub mod paragraph;
 pub mod pathfinder;
 pub mod pattern_options;
+pub mod plugin_panel;
 pub mod preflight;
 pub mod properties;
 pub mod retype;
@@ -84,12 +85,12 @@ use craft::ui::runtime::commands::CommandStates;
 use craft::ui::runtime::env::{Label, with_env};
 use craft::ui::sections::{HeaderStrength, Section};
 use craft::ui::text::{NumberField, link_toggle};
+use craft_geom::shapes::CornerKind;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{LiveCorners, LiveShape, Node, NodeId, NodeKind, StrokeLayer};
 use vectorcraft_engine::inspect::StrokeMixed;
-use vectorcraft_geom::shapes::CornerKind;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
@@ -625,6 +626,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         crate::addons::pen::ID => crate::addons::pen::show(app, ui),
         crate::addons::units::ID => crate::addons::units::show(app, ui),
         id if library_panel::parse(id).is_some() => library_panel::show(app, ui, id),
+        id if plugin_panel::parse(id).is_some() => plugin_panel::show(app, ui, id),
         _ => {
             Text::new(tl!("This panel is on the roadmap (see the parity plan).")).shade(Shade::Muted).show(ui);
         }
@@ -1048,7 +1050,7 @@ pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
         .swap_button(tl!("Swap Fill and Stroke"))
         .default_button(tl!("Default Fill and Stroke"))
         .popover(false)
-        .drags([Some(PanelDrag::paint(fill)), Some(PanelDrag::paint(stroke))])
+        .drags([Some(PanelDrag::paint_from(fill, current.map(|c| c.0))), Some(PanelDrag::paint_from(stroke, current.map(|c| c.0)))])
         .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
         .show(ui);
     proxy_events(app, &out);
@@ -1199,6 +1201,14 @@ pub(crate) enum Live {
     Released,
 }
 
+/// The reply's warning, or the first warning from its command steps, in the engine's English.
+pub(crate) fn command_warning(answer: &Value) -> Option<&str> {
+    answer
+        .get("warning")
+        .and_then(Value::as_str)
+        .or_else(|| answer.get("results")?.as_array()?.iter().find_map(|step| step.get("warning").and_then(Value::as_str)))
+}
+
 /// Run `cmd` live: while dragging, preview on top of an interaction snapshot; on release, commit
 /// it as one undo step. Falls back to a plain run when no document is open.
 pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params: Value, phase: Live) {
@@ -1213,10 +1223,7 @@ pub(crate) fn live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, params:
         }
         match app.session.preview(cmd, &params) {
             Ok(answer) => {
-                let warning = answer
-                    .get("warning")
-                    .and_then(Value::as_str)
-                    .or_else(|| answer.get("results")?.as_array()?.iter().find_map(|step| step.get("warning").and_then(Value::as_str)));
+                let warning = command_warning(&answer);
                 let shown = app.ui.live_warning.take();
                 if let Some(warning) = warning {
                     app.status(warning.to_string());
@@ -1515,7 +1522,7 @@ mod tests {
                 unlinked_process_color: false,
                 held: Default::default(),
             };
-            PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None }
+            PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None, source: None }
         };
         app.run("swatch.edit", json!({"name": name, "color": "#00ff00"})).unwrap();
         let held = drag(&app);
@@ -1552,7 +1559,7 @@ mod tests {
             unlinked_process_color: true,
             held: Default::default(),
         };
-        let drag = PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": name}), rows: Some(rows), library: None };
+        let drag = PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": name}), rows: Some(rows), library: None, source: None };
         app.run("swatch.edit", json!({"name": name, "color": "#ff8800"})).unwrap();
         drop_paint(&mut app, Well::Primary, &drag);
         assert_eq!(current_paints(&app).0, app.session.active().unwrap().doc.swatch(name).unwrap().paint);
@@ -1588,7 +1595,7 @@ mod tests {
                     unlinked_process_color: false,
                     held: Default::default(),
                 };
-                let drag = PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None };
+                let drag = PanelDrag::Paint { paint, params: json!({"swatch": name}), rows: Some(rows), library: None, source: None };
                 if different_drawing {
                     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
                 }
@@ -1684,6 +1691,8 @@ mod tests_menu_names;
 mod tests_panel_rows;
 #[cfg(test)]
 mod tests_panel_spacing;
+#[cfg(test)]
+mod tests_plugin_panel;
 #[cfg(test)]
 mod tests_script_console;
 #[cfg(test)]
