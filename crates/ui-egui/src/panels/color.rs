@@ -10,8 +10,9 @@
 //! Cmd/Ctrl-clicking the spectrum recolours (Complement, with Shift Invert).
 //!
 //! `ui.colorPanel` picks a mode, shows or hides the options and checks or unchecks Show Recent
-//! Colors as the panel menu does, and switches RGB to percent and back. `ui.colorRgbPercent`
-//! switches RGB between percent and 0 to 255 from the command palette or a keyboard shortcut.
+//! Colors as the panel menu does, and switches RGB to percent and back. A double click right of an
+//! R, G or B field, or `ui.colorRgbPercent` from the command palette or a keyboard shortcut,
+//! switches RGB between percent and 0 to 255.
 
 use craft::color_ui::ui::{
     ColorPanel, ColorPanelAction, ColorPanelCommand, ColorPanelLayout, ColorPanelMenu, ColorPanelMode, ColorPanelOutput, ColorPanelShown,
@@ -671,6 +672,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A chip names its model, so the CMYK sliders don't turn an RGB recent color into inks (#11407) and a Lab color
     // outside sRGB isn't clipped; a gray chip sets its sRGB, so it keeps the RGB sliders.
     let recent_models: Vec<_> = stored.iter().map(|color| (!matches!(color, Color::Gray { .. })).then(|| model_values(color))).collect();
+    // A chip shows its color's values in the color's own model, as the Swatches panel's chips do (#11408).
+    let recent_labels: Vec<_> = stored.iter().map(|color| Some(super::libraries::own_value(color).into())).collect();
     let before = app.ui.color_panel;
     let out = ColorPanel::new(Bind::bound(&mut app.ui.color_panel), [fill_color, stroke_color])
         .layout(LAYOUT)
@@ -679,10 +682,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .shown(rows)
         .recent(&chips)
         .recent_models(&recent_models)
+        .recent_labels(&recent_labels)
         // The drag keeps a recent colour's own model for the Swatches panel.
         .recent_payload(move |i| stored.get(i).copied())
         .gamut(printable)
         .working_rgb(&WorkingRgb)
+        // A double click right of an R, G or B field switches percent and 0 to 255. The units buttons also
+        // take Enter, Space and accessibility activation; `ui.colorRgbPercent` remains a shortcut path.
+        .rgb_units_cell(true)
         .show(ui);
     apply_with(app, &tgt, active_target, &out, shown_mode);
     let now = app.ui.color_panel.mode;

@@ -233,6 +233,7 @@ pub(crate) fn mesh_warp_image_with(
         e.colorize = None;
         e.colorize_overprint = false;
         e.image_quad = None;
+        e.embedded_profile = false;
     }
     if mesh_warp_cost(k) > MAX_GENERATED {
         return g;
@@ -240,8 +241,9 @@ pub(crate) fn mesh_warp_image_with(
     // A grayscale image's fill color colorizes each piece, overprinting as the image's does; the
     // group of pieces takes none.
     let (colorize, colorize_overprint) = (n.extras().colorize.clone(), n.extras().colorize_overprint);
-    // Each piece shows what the image shows: its color mask's masked pixels.
-    let color_mask = n.extras().color_mask.clone();
+    // Each piece shows what the image shows: its color mask's masked pixels, and its inks through
+    // the profile it shows them through.
+    let (color_mask, embedded_profile) = (n.extras().color_mask.clone(), n.extras().embedded_profile);
     let (pw, ph) = (im.width as f64, im.height as f64);
     let at = |i: usize, j: usize| Point::new(pw * i as f64 / k as f64, ph * j as f64 / k as f64);
     // A distorted image's pixels reach the page through its projective map.
@@ -275,6 +277,7 @@ pub(crate) fn mesh_warp_image_with(
                 image.extras_mut().colorize = colorize.clone();
                 image.extras_mut().colorize_overprint = colorize_overprint;
                 image.extras_mut().color_mask = color_mask.clone();
+                image.extras_mut().embedded_profile = embedded_profile;
                 if masked {
                     // Preserve Shape Using Transparency: the triangle is the piece's alpha (a
                     // white opacity mask) instead of its clipping path.
@@ -404,11 +407,13 @@ pub fn is_drawn_live(n: &Node) -> bool {
 /// Mesh tessellation as flat-filled paths (no stroke): each patch cut `n`×`n`, its quads joined
 /// where the colour hardly changes ([`GradientMesh::pieces`]).
 pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
+    let sources = crate::symbol_overrides::source_inks(|| m.points.iter().map(|p| (p.color, None)).collect());
     m.pieces(n)
         .into_iter()
         .map(|q| {
             let mut ap = Appearance::default();
             let mut fl = FillLayer::new(Paint::solid(q.color));
+            fl.source_inks = sources.clone();
             fl.opacity = q.opacity;
             ap.items.push(AppearanceItem::Fill(fl));
             Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap)
