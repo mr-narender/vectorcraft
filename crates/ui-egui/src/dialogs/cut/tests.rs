@@ -82,6 +82,17 @@ fn the_preview_follows_the_fields_and_the_selection() {
 }
 
 #[test]
+fn the_cut_preview_reports_a_media_length_without_a_width() {
+    let mut app = opened();
+    set(&mut app, "mediaLength", json!(100.0));
+    let preview = reply(&app, PREVIEW);
+
+    assert!(preview["mediaWidth"].is_null(), "{preview}");
+    assert_eq!(preview["mediaLength"], 100.0);
+    assert_eq!(media_summary(&preview), "Media: 100 mm long.");
+}
+
+#[test]
 fn a_refused_setting_shows_why_and_ok_keeps_the_dialog_open() {
     let mut app = opened();
     let dir = vectorcraft_testkit::TempDir::new("cut-dialog-refused");
@@ -190,15 +201,20 @@ fn a_graphtec_gpgl_job_sends_its_tool_condition_and_acceleration() {
 }
 
 #[test]
-fn fractional_tool_conditions_and_accelerations_are_refused() {
+fn fractional_values_for_whole_number_cut_settings_are_refused() {
     let dir = vectorcraft_testkit::TempDir::new("cut-dialog-fractional-tool");
-    for key in ["toolCondition", "toolAcceleration"] {
+    for key in ["toolCondition", "toolAcceleration", "toolForce", "toolSpeed", "toolDepth", "columns"] {
         let mut app = opened();
-        set(&mut app, "machine", json!("graphtec-ce8000-60"));
-        set(&mut app, "language", json!("gpgl"));
-        set(&mut app, "toolForce", json!(15));
-        set(&mut app, "toolAcceleration", json!(2));
-        set(&mut app, "toolCondition", json!(4));
+        if key == "toolDepth" {
+            set(&mut app, "machine", json!("silhouette-cameo-4"));
+            set(&mut app, "toolDepth", json!(6));
+        } else {
+            set(&mut app, "machine", json!("graphtec-ce8000-60"));
+            set(&mut app, "language", json!("gpgl"));
+            set(&mut app, "toolForce", json!(15));
+            set(&mut app, "toolAcceleration", json!(2));
+            set(&mut app, "toolCondition", json!(4));
+        }
         app.run("ui.cutDryRun", json!({})).unwrap();
         let file = dir.join(format!("{key}.gpgl"));
         set(&mut app, PATH, json!(file.to_string_lossy()));
@@ -522,6 +538,19 @@ fn closing_the_last_document_clears_the_preview_and_the_dry_run() {
     frame(&mut app);
     assert!(fields(&app).get(PREVIEW).is_none());
     assert!(fields(&app).get(TRANSCRIPT).is_none());
+}
+
+#[test]
+fn closing_the_last_document_clears_its_preview_error() {
+    let mut app = opened();
+    app.run("select.none", json!({})).unwrap();
+    frame(&mut app);
+    assert!(fields(&app).text(ERROR).is_some_and(|error| error.contains("nothing to cut")));
+
+    assert!(app.session.close_document(0));
+    frame(&mut app);
+    assert!(fields(&app).text(ERROR).is_none(), "the error belonged to the drawing that closed");
+    assert!(app.run("ui.cutDryRun", json!({})).unwrap_err().contains("no document"));
 }
 
 #[test]
@@ -1011,6 +1040,34 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
 }
 
 #[test]
+fn exporting_a_cut_file_waits_for_a_pending_panel_request() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-export-while-panel-pending");
+    let file = dir.join("job.plt");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (send, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_WRITE, target, control: control.clone(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_WRITE}))));
+
+    confirm(&mut app);
+    assert!(is_open(&app), "export waits for the cutter panel request");
+    assert!(!file.exists());
+    assert!(!control.canceled(), "the pending panel request is kept");
+    send.send(Ok(PanelDone::Wrote)).unwrap();
+    frame(&mut app);
+    assert_eq!(reply(&app, PANEL)["ok"], true);
+
+    confirm(&mut app);
+    assert!(!is_open(&app));
+    assert!(!std::fs::read(&file).unwrap().is_empty(), "the file is written once the request completes");
+}
+
+#[test]
 fn opening_cut_again_while_a_send_runs_keeps_the_send() {
     use std::io::Read as _;
 
@@ -1039,7 +1096,7 @@ fn opening_cut_again_while_a_send_runs_keeps_the_send() {
 }
 
 #[test]
-fn a_dry_run_refusal_stays_when_the_preview_is_made_again_in_the_same_frame() {
+fn the_cut_preview_rejects_rounding_past_the_media_edge() {
     use craft::ui::testing::Fixture;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1064,19 +1121,30 @@ fn a_dry_run_refusal_stays_when_the_preview_is_made_again_in_the_same_frame() {
     fixture.settle();
     let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
     // The 25.4 mm square ends 25.42 mm across, on the media's edge: HP-GL writes 1,017 units (25.425 mm), past it.
-    set("mediaWidth", json!(25.42));
+    set("mediaWidth", json!(25.45));
     set("positionX", json!(0.02));
     fixture.settle();
     assert!(fields(&app.borrow()).text(ERROR).is_none(), "{:?}", fields(&app.borrow()).text(ERROR));
     assert!(fields(&app.borrow()).get(PREVIEW).is_some());
-    // A changed field and Dry Run in one frame: the preview is made again, and the refusal stays.
+    set("mediaWidth", json!(25.42));
+    fixture.settle();
+    let error = fields(&app.borrow()).text(ERROR).map(str::to_string);
+    assert!(error.as_deref().is_some_and(|e| e.contains("past the media's width")), "{error:?}");
+    assert!(fields(&app.borrow()).get(PREVIEW).is_none());
+
+    set("mediaWidth", json!(25.45));
+    fixture.settle();
+    assert!(fields(&app.borrow()).text(ERROR).is_none());
+    assert!(fields(&app.borrow()).get(PREVIEW).is_some());
+    // Changing the width and clicking Dry Run in the same frame leaves the refusal visible.
     let at = fixture.by_label("Dry Run").expect("the Dry Run button").center();
     let button = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     fixture.frame(vec![egui::Event::PointerMoved(at)]).frame(vec![button(true)]);
-    set("passes", json!(2));
+    set("mediaWidth", json!(25.42));
     fixture.frame(vec![button(false)]).settle();
     let error = fields(&app.borrow()).text(ERROR).map(str::to_string);
     assert!(error.as_deref().is_some_and(|e| e.contains("past the media's width")), "{error:?}");
+    assert!(fields(&app.borrow()).get(PREVIEW).is_none());
     assert!(fields(&app.borrow()).get(TRANSCRIPT).is_none());
 }
 
@@ -1346,6 +1414,52 @@ fn changing_the_panel_target_clears_completed_values_before_write() {
 }
 
 #[test]
+fn opening_cut_again_while_a_panel_request_runs_keeps_the_request() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (send, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_WRITE, target, control: control.clone(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_WRITE}))));
+
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert!(is_open(&app));
+    assert!(!control.canceled(), "reopening Cut keeps the pending panel request");
+    assert_eq!(reply(&app, PANEL)["running"], PANEL_WRITE);
+    send.send(Ok(PanelDone::Wrote)).unwrap();
+    frame(&mut app);
+    assert_eq!(reply(&app, PANEL), json!({"ok": true, "action": PANEL_WRITE}));
+}
+
+#[test]
+fn reconnecting_a_cutter_waits_for_the_canceled_panel_worker() {
+    let mut app = opened();
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let replacement = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!(first.local_addr().unwrap().to_string()));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (release, hold) = mpsc::channel();
+    let (_reply, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    let worker = std::thread::spawn(move || {
+        let _ = hold.recv();
+    });
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_READ, target, control: Arc::clone(&control), done, thread: Some(worker) });
+
+    set(&mut app, "address", json!(replacement.local_addr().unwrap().to_string()));
+    assert!(control.canceled(), "changing the address still cancels the old request");
+    assert!(start_panel(&mut app, PANEL_READ).is_err(), "the previous worker still holds its connection");
+    assert!(app.cut_dialog.as_ref().unwrap().panel.is_none());
+    release.send(()).unwrap();
+}
+
+#[test]
 fn changing_the_panel_target_cancels_pending_replies_even_when_changed_back() {
     let mut app = opened();
     set(&mut app, "machine", json!("gcc-jaguar-v-61"));
@@ -1362,4 +1476,50 @@ fn changing_the_panel_target_cancels_pending_replies_even_when_changed_back() {
     set(&mut app, "address", json!("127.0.0.1:1234"));
     assert!(fields(&app).get(PANEL).is_none());
     assert!(fields(&app).number("panelForce").is_none());
+}
+
+#[test]
+fn a_closed_cut_waits_for_its_canceled_send_before_using_the_same_file() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-reopen-canceled-send");
+    let file = dir.join("job.plt");
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    let (release, hold) = mpsc::channel();
+    let (reply, done) = mpsc::channel();
+    // Represent a transport operation that is waiting for the device even after Cancel.
+    let worker = std::thread::spawn(move || {
+        let _ = hold.recv();
+        let _ = reply.send(Err("canceled".into()));
+    });
+    app.cut_dialog.as_mut().unwrap().sending = Some(Sending {
+        control: Arc::clone(&control),
+        done,
+        thread: Some(worker),
+        warnings: vec![],
+        file: Some(file.to_string_lossy().into_owned()),
+    });
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+    frame(&mut app);
+    assert!(!is_open(&app));
+    assert!(control.canceled(), "closing still requests cancellation");
+
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert!(is_open(&app), "Cut can reopen while the worker drains");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    confirm(&mut app);
+    assert!(!file.exists(), "export reached a destination still owned by the canceled send");
+    assert!(is_open(&app));
+
+    set(&mut app, "connection", json!("file"));
+    set(&mut app, "devicePath", json!(file.to_string_lossy()));
+    assert!(start_send(&mut app).is_err(), "a second send reached a destination still owned by the canceled send");
+    assert!(app.cut_dialog.as_ref().unwrap().sending.is_none());
+    release.send(()).unwrap();
+    while app.canceled_cut_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
+        std::thread::yield_now();
+    }
+    confirm(&mut app);
+    assert!(!std::fs::read(&file).unwrap().is_empty(), "export proceeds after the canceled worker finishes");
 }

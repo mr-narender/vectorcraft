@@ -100,6 +100,7 @@ const PANEL: &str = "__panel";
 /// The panel setting rows, which are not remembered.
 const PANEL_KEYS: [&str; 5] = ["panelBladeOffset", "panelForce", "panelQuality", "panelSmoothing", "panelAutoUnroll"];
 /// The `panelBladeOffset` value that leaves the panel's blade offset as it is.
+#[cfg(not(target_arch = "wasm32"))]
 const KEEP: &str = "keep";
 /// Why a panel button pressed by automation reads or writes nothing.
 const PANEL_BY_PERSON: &str = "Only the person at the keyboard can read or write a cutter's panel settings";
@@ -340,9 +341,12 @@ pub(crate) struct Open {
     panel_target: [Option<FieldValue>; 7],
 }
 
-/// What a panel request that ended well brought back.
+/// What a panel request that ended well brought back. The web build starts no panel request, so
+/// there the enum has no variants.
 enum PanelDone {
+    #[cfg(not(target_arch = "wasm32"))]
     Read(vectorcraft_cut::panel::Report),
+    #[cfg(not(target_arch = "wasm32"))]
     Wrote,
 }
 
@@ -381,6 +385,24 @@ impl Drop for Sending {
     /// A send stops when its dialog closes.
     fn drop(&mut self) {
         self.control.cancel();
+    }
+}
+
+fn require_canceled_worker_finished(app: &mut VectorcraftApp) -> Result<(), String> {
+    if app.canceled_cut_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
+        return Err(tl!("Wait for the canceled cutter operation to finish.").into());
+    }
+    app.canceled_cut_worker = None;
+    Ok(())
+}
+
+fn close_open(app: &mut VectorcraftApp, mut open: Open) {
+    // Dropping the job requests cancellation. Keep the handle until the worker releases its connection.
+    if let Some(sending) = &mut open.sending {
+        app.status(closed_while_sending(sending));
+        app.canceled_cut_worker = sending.thread.take();
+    } else if let Some(panel) = &mut open.panel {
+        app.canceled_cut_worker = panel.thread.take();
     }
 }
 
@@ -639,11 +661,8 @@ fn params(catalog: &Catalog, fields: &DialogFields) -> Value {
     if let Some(tool) = tool {
         p.insert("tool".into(), json!(tool));
     }
-    let whole = |k: &str| {
-        fields
-            .number(k)
-            .map(|n| if matches!(k, "toolCondition" | "toolAcceleration") && n.fract() != 0.0 { json!(n) } else { json!(n.round() as i64) })
-    };
+    // Send fractions as entered so the cut command can report that the setting needs a whole number.
+    let whole = |k: &str| fields.number(k).map(|n| if n.fract() == 0.0 { json!(n as i64) } else { json!(n) });
     let shown = [
         ("toolCondition", language.condition && machine.conditions.is_some()),
         ("toolSpeed", language.speed && machine.speed.is_some()),
@@ -716,10 +735,13 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if app.session.active().is_none() {
         return Err("no document".into());
     }
-    // Cut is open with a send running: it stays open as it is, so the send keeps its progress and
-    // its result.
-    if is_open(app) && app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
-        return Ok(Value::Null);
+    // Keep an open dialog's progress and result while a send or panel request is running.
+    if is_open(app) {
+        if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some() || o.panel.is_some()) {
+            return Ok(Value::Null);
+        }
+    } else if let Some(closed) = app.cut_dialog.take() {
+        close_open(app, closed);
     }
     let reply = app.session.execute("cut.machines", &json!({})).map_err(|e| e.to_string())?;
     let catalog = Catalog::read(&reply);
@@ -779,14 +801,18 @@ fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFie
 
 /// OK: encodes the program with `cut.export`, remembers the settings and writes the program to a
 /// file asked for in a save panel (the web downloads it). A refused setting keeps the dialog open, and
-/// so does OK while a send runs.
+/// so does OK while a send or panel request runs.
 /// A machine chosen in the same request as OK has its tool settings loaded first ([`sync_machine`]).
 /// The file the document was read from, when reading it left things out, is refused when typed in
 /// Path, and asked about first when picked in the save panel.
 fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFields) -> Result<(), String> {
-    // OK closes the dialog, which would cancel the send and drop its result.
+    require_canceled_worker_finished(app)?;
+    // OK closes the dialog, canceling any pending operation and dropping its result.
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err(EXPORT_WHILE_SENDING.into());
+    }
+    if app.cut_dialog.as_ref().is_some_and(|o| o.panel.is_some()) {
+        return Err(tl!("Wait for the cutter panel request to finish before exporting a cut file.").into());
     }
     let mut fields = synced(app, fields.clone()).0;
     // The answer is taken before the frame's pump loads a machine chosen in the same request: the
@@ -902,6 +928,7 @@ pub(crate) fn dry_run(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// a value is missing, or the job is refused.
 #[cfg(not(target_arch = "wasm32"))]
 fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
+    require_canceled_worker_finished(app)?;
     let catalog = app.cut_dialog.as_ref().map(|o| Arc::clone(&o.catalog)).ok_or("Cut is not open")?;
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err("a job is being sent already".into());
@@ -1069,6 +1096,7 @@ fn start_panel(app: &mut VectorcraftApp, action: &'static str) -> Result<(), Str
     use vectorcraft_cut::panel;
 
     sync_panel_target(app);
+    require_canceled_worker_finished(app)?;
     let catalog = app.cut_dialog.as_ref().map(|o| Arc::clone(&o.catalog)).ok_or("Cut is not open")?;
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err(PANEL_WHILE_SENDING.into());
@@ -1166,7 +1194,9 @@ fn show_panel(app: &mut VectorcraftApp) {
         }
     }
     let state = match result {
+        #[cfg(not(target_arch = "wasm32"))]
         Ok(PanelDone::Wrote) => json!({"ok": true, "action": action}),
+        #[cfg(not(target_arch = "wasm32"))]
         Ok(PanelDone::Read(report)) => {
             let c = report.conditions;
             let mut unread = report.unread;
@@ -1276,8 +1306,10 @@ fn sync_panel_target(app: &mut VectorcraftApp) {
         return;
     }
     open.panel_target = target;
-    // Dropping the request cancels it and prevents a late reply after switching back.
-    open.panel = None;
+    // Dropping the request prevents a late reply after switching back, but its worker may still be active.
+    if let Some(mut panel) = open.panel.take() {
+        app.canceled_cut_worker = panel.thread.take();
+    }
     for key in PANEL_KEYS.into_iter().chain([PANEL]) {
         set_field(app, key, None);
     }
@@ -1297,17 +1329,17 @@ pub(crate) fn sync(app: &mut VectorcraftApp) {
 /// runs `cut.preview` again when the fields, the selection or the document have changed.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(open) = app.cut_dialog.take() else { return };
-    let Some(dialogs) = app.dialogs() else { return };
-    let Some(action) = dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())) else {
-        // The dialog closed: a send still running is canceled as `open` drops, and the status
-        // line says how far it got.
-        if let Some(sending) = &open.sending {
-            app.status(closed_while_sending(sending));
-        }
+    let Some(action) =
+        app.dialogs().and_then(|dialogs| dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())))
+    else {
+        close_open(app, open);
         return;
     };
     let catalog = Arc::clone(&open.catalog);
-    let Some(fields) = fields_of(app) else { return };
+    let Some(fields) = fields_of(app) else {
+        close_open(app, open);
+        return;
+    };
     app.cut_dialog = Some(open);
     let fields = sync_machine(app, fields);
     // A Dry Run refusal stays shown when the preview below is made again in the same frame.
@@ -1331,10 +1363,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let p = params(&catalog, &fields);
     let Some(key) = preview_key(app, &p) else {
-        // No document: what was shown belonged to the one that closed.
+        // The old preview and its error belong to the document that closed.
         if let Some(open) = app.cut_dialog.as_mut() {
-            open.shown = None;
+            let had_preview = open.shown.take().is_some();
             open.transcript = None;
+            if had_preview && !refused {
+                set_field(app, ERROR, None);
+            }
         }
         set_field(app, PREVIEW, None);
         set_field(app, TRANSCRIPT, None);
@@ -1395,6 +1430,18 @@ fn cut_order(p: &Value) -> Option<String> {
     Some(order)
 }
 
+/// Reports the media dimensions available in the Cut preview.
+fn media_summary(p: &Value) -> String {
+    match (p["mediaWidth"].as_f64(), p["mediaLength"].as_f64()) {
+        (Some(w), Some(l)) => {
+            crate::i18n::fmt(tl!("Media: {width} × {length} mm."), &[("width", &shown(&json!(w), 1)), ("length", &shown(&json!(l), 1))])
+        }
+        (Some(w), None) => crate::i18n::fmt(tl!("Media: {width} mm wide."), &[("width", &shown(&json!(w), 1))]),
+        (None, Some(l)) => crate::i18n::fmt(tl!("Media: {length} mm long."), &[("length", &shown(&json!(l), 1))]),
+        (None, None) => tl!("No media size: the preview shows the cut's own box.").to_string(),
+    }
+}
+
 /// The preview row: the toolpaths on the media, their cut order as text, the job's numbers, its warnings or the reason it is refused, the
 /// machine's notes, and the last Dry Run's program.
 fn preview_ui(ui: &mut egui::Ui, fields: &mut DialogFields, catalog: &Catalog) -> egui::Response {
@@ -1435,14 +1482,7 @@ fn preview_ui(ui: &mut egui::Ui, fields: &mut DialogFields, catalog: &Catalog) -
                 if let Some(order) = cut_order(p) {
                     Text::new(order).show(ui);
                 }
-                let media = match (p["mediaWidth"].as_f64(), p["mediaLength"].as_f64()) {
-                    (Some(w), Some(l)) => {
-                        crate::i18n::fmt(tl!("Media: {width} × {length} mm."), &[("width", &shown(&json!(w), 1)), ("length", &shown(&json!(l), 1))])
-                    }
-                    (Some(w), None) => crate::i18n::fmt(tl!("Media: {width} mm wide."), &[("width", &shown(&json!(w), 1))]),
-                    _ => tl!("No media size: the preview shows the cut's own box.").to_string(),
-                };
-                Text::new(media).show(ui);
+                Text::new(media_summary(p)).show(ui);
                 for warning in p["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                     Notice::new(Tone::Warn, crate::i18n::message(crate::i18n::current(), warning)).layout(NoticeLayout::Inline).show(ui);
                 }

@@ -56,6 +56,12 @@ pub struct NodeExtras {
     /// Dimension object: the live measurement it draws; its ordinary group children hold its
     /// exportable appearance (Object › Dimensions, the Dimension tool).
     pub dimension: Option<Box<crate::dimension::Dimension>>,
+    /// The path endpoints linked to ports on other objects, with the routing rule.
+    pub connector: Option<crate::connector::Connector>,
+    /// Local axes for generic path and compound ports, preserving shear and handedness across bounding-box resets.
+    pub port_frame: Option<craft_geom::Affine>,
+    /// The straight segment's local vector from first to last anchor before its frame became singular.
+    pub port_segment_delta: Option<craft_geom::Vec2>,
     /// Flare object: the settings its group was drawn with (the Flare tool); its ordinary group
     /// children hold its art.
     pub flare: Option<Box<crate::flare::FlareSpec>>,
@@ -132,6 +138,11 @@ pub struct NodeExtras {
     /// Generated art object: the generator plug-in and parameters its group's children were drawn
     /// with (`plugin.generate`); its ordinary group children hold its art ([`crate::generated`]).
     pub generated: Option<Box<crate::generated::GeneratedArt>>,
+    /// Marked as the clipping path of the clip group or clipping layer that holds it, for an object
+    /// whose kind has no mark of its own: a compound path, type, or a group of the pieces a clipping
+    /// path's effects draw (a path keeps it in its kind). Read and set with
+    /// [`Node::is_clipping_path`] and [`Node::set_clipping_path`]. Files don't write it.
+    pub clipping: bool,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -153,6 +164,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     slice: None,
     perspective: None,
     dimension: None,
+    connector: None,
+    port_frame: None,
+    port_segment_delta: None,
     flare: None,
     intertwine: None,
     intertwine_tiers: Vec::new(),
@@ -174,6 +188,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     image_quad: None,
     embedded_profile: false,
     generated: None,
+    clipping: false,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

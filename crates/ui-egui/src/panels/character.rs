@@ -713,6 +713,9 @@ pub(crate) fn preview_base(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Doc
 
 /// The text object the Type tool is editing and its selection, clamped to that object's text in `doc`.
 fn editing_in(app: &VectorcraftApp, doc: &vectorcraft_doc::Document) -> Option<(NodeId, usize, usize)> {
+    if !app.session.tool_has_text_selection() {
+        return None;
+    }
     let o = app.session.tool_options();
     let id = NodeId(o.get("editing")?.as_u64()?);
     let len = match &doc.node(id)?.kind {
@@ -1085,13 +1088,19 @@ fn number(v: f32) -> f64 {
 
 /// The unit the type lengths show in.
 pub(crate) fn type_unit(app: &VectorcraftApp) -> DocUnit {
-    doc_unit(app.session.type_unit())
+    input_unit(app, app.session.type_unit())
 }
 
 /// `unit` as the controls' length unit: pixels are points in the document.
 pub(crate) fn doc_unit(unit: vectorcraft_doc::Unit) -> DocUnit {
     // PLAN: assumed canvas::rulers::unit_kind(Unit) -> UnitKind (canvas-w15).
     DocUnit::new(crate::canvas::rulers::unit_kind(unit), 72.0)
+}
+
+/// Apply the picas bare-number preference without changing the displayed unit.
+fn input_unit(app: &VectorcraftApp, unit: vectorcraft_doc::Unit) -> DocUnit {
+    let unit = doc_unit(unit);
+    if app.session.prefs.numbers_without_units_are_points && unit.kind == UnitKind::Picas { unit.bare_in(UnitKind::Points) } else { unit }
 }
 
 /// How many of `unit` a point is.
@@ -1323,6 +1332,7 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
     let mut controls = CharacterControls::new(tl!("Character"), &values, &[], &styles)
         .unit(unit)
+        .leading_unit(input_unit(app, app.session.east_asian_type_unit()))
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
@@ -1345,15 +1355,20 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
 }
 
+/// Whether the panel has a text context, including a text-editing caret or text in selected groups.
+pub(crate) fn has_text(app: &VectorcraftApp) -> bool {
+    text_style(app).is_some()
+}
+
 /// Whether [`show`] draws only the empty state: no type is selected and the Snap to Glyph options are hidden.
 pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
-    text_style(app).is_none() && !app.ui.snap_to_glyph_options
+    !has_text(app) && !app.ui.snap_to_glyph_options
 }
 
 /// The Character panel: the controls over the selected type (an empty state without any), then the
 /// Snap to Glyph options while they are shown, which need no type.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    if text_style(app).is_none() {
+    if !has_text(app) {
         app.character_focus = None;
         super::empty_state(ui, "type", tl!("No text selected"), tl!("Select a text object to edit its character attributes."));
     } else {
@@ -1736,7 +1751,8 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
 fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
     let target = character_target(app, false);
     let unit = type_unit(app);
-    let lengths = LengthUnits::new(UnitKind::Points, unit.kind, unit.pixels_per_inch);
+    let mut lengths = LengthUnits::new(UnitKind::Points, unit.kind, unit.pixels_per_inch);
+    lengths.bare = unit.bare;
     let scale = unit_scale(unit);
     let units = Env::of(ui).units();
     let presets: Vec<Entry<NumberPick>> = SIZE_PRESETS
@@ -1764,7 +1780,9 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     }
     Divider::vertical().show(ui);
     let link = crate::panels::option_link(tl!("Character:")).show(ui).response;
-    Popover::new(tl!("Character options"), Bind::kept()).overlay(|overlay| overlay.opened_by(&link, Trigger::Click)).show(ui, |ui, _| show(app, ui));
+    Popover::new(tl!("Character options"), Bind::kept())
+        .overlay(|overlay| overlay.opened_by(&link, Trigger::Click))
+        .show(ui, |ui, _| super::popup_view::show(app, ui, show));
     Row::new().show(ui, |ui, _| {
         font_menu::font_fields(app, ui);
         size_field(app, ui, tl!("Font Size"));
