@@ -258,7 +258,7 @@ pub struct VectorcraftApp {
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The font menu whose live preview the canvas shows, while one does.
-    pub(crate) font_preview_owner: Option<egui::Id>,
+    pub(crate) font_preview_owner: Option<font_menu::FontPreviewOwner>,
     /// Saves and exports running in the background (Preferences → File Handling).
     pub background: background::Background,
     /// Documents being read off the UI thread ([`opening`]).
@@ -334,6 +334,8 @@ pub struct VectorcraftApp {
     pub(crate) print_dialog: dialogs::print::PrintDialogs,
     /// The Save PDF dialog's record, while it is open.
     pub(crate) save_pdf: Option<dialogs::save_pdf::SavePdfOpen>,
+    /// Summary checks dropped while they were encoding, also by a closed Save PDF dialog: the next one waits for them.
+    pub(crate) pdf_checks_settling: dialogs::save_pdf::SettlingChecks,
     /// The open dialogs of the Object menu.
     pub(crate) object_dialogs: dialogs::object_dialogs::ObjectDialogs,
     /// The open dialogs of the colour area.
