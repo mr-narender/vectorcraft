@@ -61,7 +61,8 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
 /// passes to Edit Symbol; and the source box inferred by Free Distort); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 43] = [
+const REPLAY_ONLY: [(&str, &str); 44] = [
+    ("action.batch", "resolvedBatchSteps"),
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
     ("file.new", "created"),
@@ -107,10 +108,18 @@ const REPLAY_ONLY: [(&str, &str); 43] = [
     ("artboard.move", "matchedArt"),
 ];
 
+pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
+    id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
+}
+
 /// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values (a batch: its steps').
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
         if let Value::Object(m) = p {
+            if id == "document.editSvgSource" && m.contains_key("recorded") {
+                m.retain(|key, _| key == "recorded");
+                return;
+            }
             m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
         }
     };
