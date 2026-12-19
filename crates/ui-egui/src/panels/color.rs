@@ -467,9 +467,12 @@ pub(crate) fn wheel_target(app: &VectorcraftApp, ui: &Ui) -> Target {
 }
 
 /// Apply `c` to the target, or with `behind` (an Alt-click) to the inactive proxy as a solid
-/// colour, keeping the active proxy in front.
+/// colour, keeping the active proxy in front. A pick that fails, as while a plug-in run holds the documents, shows
+/// its error in the status line.
 pub(crate) fn apply(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behind: bool) {
-    let _ = try_apply(app, tgt, c, phase, behind);
+    if let Err(e) = try_apply(app, tgt, c, phase, behind) {
+        app.status(e);
+    }
 }
 
 fn try_apply(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behind: bool) -> Result<(), String> {
@@ -797,9 +800,11 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
     let recent_labels: Vec<_> = stored.iter().map(|color| Some(super::libraries::own_value(color).into())).collect();
     let before = place.settings(&app.ui);
     let mut settings = before;
+    let names = super::proxy_names(ui.ctx());
     let panel = ColorPanel::new(Bind::bound(&mut settings), [fill_color, stroke_color])
         .layout(LAYOUT)
         .wells(wells, Bind::given(active))
+        .buttons(names[2].clone(), names[3].clone())
         .edited(edited)
         .shown(rows)
         .recent(&chips)
