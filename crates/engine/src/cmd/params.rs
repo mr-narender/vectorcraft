@@ -1165,8 +1165,18 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         match id {
             crate::font_specimen::COMMAND => crate::font_specimen::check_explicit_options(params)?,
             "document.exportFont" => crate::font_export::check_explicit_options(params)?,
+            "document.exportFontFeatures" => crate::font_export::check_feature_file_options(params)?,
             _ => {}
         }
+    }
+    // A batch with `discard: true` checks its preview as a step, and a batch preview's own steps, before
+    // it ends an open preview.
+    if id == "command.batch"
+        && !in_batch
+        && let Some(preview) = params.get("preview")
+        && let Some(preview_id) = preview.get("command").and_then(Value::as_str)
+    {
+        check_params_in(preview_id, preview.get("params").unwrap_or(&Value::Null), preview_id != "command.batch")?;
     }
     let steps = match id {
         "shape.drawTrail" => Some(super::fileio::checked_shape_trail_steps(params)?),
@@ -1178,7 +1188,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         if let Some(step_id) = step.get("command").and_then(Value::as_str) {
             let step_params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
             let checked = check_params_in(step_id, step_params, true).and_then(|()| match step_id {
-                "document.exportFont" | crate::font_specimen::COMMAND if id == "action.batch" => {
+                "document.exportFont" | "document.exportFontFeatures" | crate::font_specimen::COMMAND if id == "action.batch" => {
                     crate::font_export::check_batch_path(params, step_params, step_id)
                 }
                 _ => Ok(()),

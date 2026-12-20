@@ -201,7 +201,8 @@ impl VectorcraftApp {
                 committed_preview: false,
                 value_keys: vec![],
                 value_pastes: vec![],
-                #[cfg(any(windows, test))]
+                value_edits: vec![],
+                value_copied: None,
                 value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,
@@ -392,6 +393,9 @@ impl VectorcraftApp {
         if let Some(read) = s.read.take() {
             s.read = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| read(p))));
         }
+        if let Some(open) = s.open_reader.take() {
+            s.open_reader = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p))));
+        }
         if let Some(read_head) = s.read_head.take() {
             s.read_head = Some(Box::new(move |p: &str, max: usize| file_access::check_read(p).and_then(|()| read_head(p, max))));
         }
@@ -551,6 +555,7 @@ impl VectorcraftApp {
             menu.poll(ctx);
         }
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
+        self.check_text_pastes(ctx, raw);
     }
 
     /// Saves the input that reached the Windows router's output, before the runtime filters it.
@@ -827,10 +832,18 @@ impl VectorcraftApp {
         crate::workspaces::sync_units(self);
     }
 
+    /// A document that opened, closed or became active since Home was chosen replaces it.
+    pub(crate) fn clear_stale_home(&mut self) {
+        if self.ui.home.is_some_and(|key| key != menus::home_key(self)) {
+            self.ui.home = None;
+        }
+    }
+
     /// The canvas panel's body: the document tabs, then the canvas (a pane for each document while
     /// Window › Arrange › Tile is on) and the isolation bar over it. While the current document is
     /// in a floating window, the tab strip's document draws as a pane.
     pub(crate) fn canvas_area(&mut self, ui: &mut egui::Ui) {
+        self.clear_stale_home();
         let opening = !self.opening.pending.is_empty();
         let presenting = self.ui.presenting();
         let large_tabs = self.session.prefs.large_tabs;

@@ -534,13 +534,15 @@ impl Exporter<'_> {
                 // Placing through 9-slice guides needs room for the most objects it can make
                 // (`NineSliceMap::most_placed`), and the objects it makes count.
                 // A dynamic symbol's instance shows its own appearance changes, and the instance's
-                // fill stains its art. Generated Repeater colors also replace its paints, as on the canvas.
+                // fill stains its art. Generated Repeater colors also replace its paints, and an
+                // instance that scales its art's strokes draws them scaled, as on the canvas.
                 let doc = self.doc;
                 if let Some(sym) = self.symbols.symbol(symbol) {
                     let changed;
                     let art: &Node = if n.extras().symbol_overrides.is_empty()
                         && n.extras().repeater_color.is_none()
                         && vectorcraft_doc::symbol_overrides::stain(n).is_none()
+                        && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n)
                     {
                         &sym.art
                     } else {
@@ -702,7 +704,7 @@ impl Exporter<'_> {
             let page: Vec<vectorcraft_color::Color> = m.points.iter().map(|p| self.page_color(&p.color)).collect();
             let mixed = page.windows(2).any(|w| w[0].model() != w[1].model());
             let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
-            page.iter().map(|c| if mixed && rgb { color(&c.in_model(vectorcraft_color::cms::Model::Rgb)) } else { color(c) }).collect()
+            page.iter().map(|c| if mixed && rgb { color(&self.out.in_rgb(c, self.convert)) } else { color(c) }).collect()
         });
         let pt = |p: craft_geom::Point| (p.x as f32, p.y as f32);
         let mut patches = Vec::with_capacity(m.rows as usize * m.cols as usize);

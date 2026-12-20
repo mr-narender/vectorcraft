@@ -39,6 +39,14 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("alignOpticalCenters", "Uses enclosed shapes and glyph outlines to find visual centers for Align and Distribute."),
     (
+        "alignOutsideEdges",
+        "Adds four Align buttons that move objects against the outside of the selection, key object or artboard, so that their edges touch it.",
+    ),
+    (
+        "alignPushTogether",
+        "Adds two buttons to the Align panel that slide objects together until their outlines touch, plus the Distribute Spacing value.",
+    ),
+    (
         "displayPrintSize",
         "At 100% zoom, one inch of the document fills an inch of the display, or 96 screen points where the system reports no usable display size.",
     ),
@@ -50,6 +58,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("scaleCorners", "Live corner radii scale with the art, unless the scale chooses otherwise."),
     ("scaleStrokes", "Stroke weights, dashes and effect distances scale with the art, unless the scale chooses otherwise."),
+    (
+        "scaleSymbolArtStrokes",
+        "With Scale Strokes & Effects on, scaling a symbol instance also scales the strokes in its symbol's art, for that instance only. When off, they keep their weight.",
+    ),
     (
         "trimInnerStrokeLobes",
         "Where a stroke is wider than a curve is tight, the inside of the stroke stops at the center of the curve, on the canvas, in Outline Stroke and in PDF, EPS and SVG exports.",
@@ -82,6 +94,11 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "paintbrushClickDrawsDot",
         "Clicking with the Paintbrush tool without dragging draws a dot with the current stroke, when no named brush is applied. When off, a click draws nothing.",
     ),
+    (
+        "repeatOptionsOnMake",
+        "Making a repeat other than a Repeater from Object › Repeat opens Repeat Options on the new repeat. Cancel in that dialog undoes the make while it is still the last edit. When off, the repeat is made with its default options.",
+    ),
+    ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
     (
         "holdToolKeys",
         "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
@@ -365,6 +382,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
     ("toolGroupLabels", "Shows each tool group's name above its tools in the toolbar; off, the groups follow one another with nothing between them."),
+    (
+        "toolStripsInRow",
+        "A tool group you tear off a toolbar opens as a row of tools; off, it opens as a column. Groups already torn off keep their layout.",
+    ),
     ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
     (
         "openDocumentsAsTabs",
@@ -433,6 +454,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "exportForScreensExtended",
         "Export for Screens also shows Export Preset with Save and Delete buttons, Folders in place of Create Sub-folders, Insert for filename tokens, Start at, an example file name and a Preset list for the format rows; off, it shows the standard controls only.",
+    ),
+    (
+        "exportSelectionPerObject",
+        "File › Export Selection collects one asset per selected object; an object inside another selected object is part of that object's asset. When off, it collects the selection as one asset.",
     ),
     (
         "autosaveRecovery",

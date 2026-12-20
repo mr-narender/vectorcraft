@@ -73,6 +73,7 @@ pub mod connector;
 mod context;
 mod cursor;
 mod input;
+mod kept_patterns;
 mod readout;
 
 pub use context::{
@@ -82,6 +83,7 @@ pub use context::{
 pub use cursor::Cursor;
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
+pub use kept_patterns::KeptPatterns;
 pub use readout::Readout;
 
 /// Visual feedback drawn by the UI in screen space (coordinates here are document space).
@@ -292,6 +294,12 @@ pub trait Tool: Send {
     fn value_box_takes(&self, _text: &str) -> bool {
         false
     }
+    /// Select All, or the emptying half of Cut, in the open value box's active value
+    /// ([`value_box::ValueEdit`]). Returns whether the box changed; with the box closed nothing
+    /// changes.
+    fn value_box_edit(&mut self, _cx: &ToolContext, _edit: value_box::ValueEdit) -> bool {
+        false
+    }
     /// IME composition (marked text) for the tool that wants text: `text` replaces the previous
     /// marked text (or the selection); an empty `text` ends the composition. `active_chars` is the
     /// clause being converted, in characters of `text`. The committed result arrives through
@@ -373,6 +381,11 @@ pub trait Tool: Send {
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.
     fn history_moved(&mut self) {}
+    /// The meshes and envelopes whose points the drag under way names by index, from its press on.
+    /// The session ends the drag when a command from outside the tool adds or removes their lines.
+    fn dragged_meshes(&self) -> Vec<NodeId> {
+        vec![]
+    }
     /// A press on the canvas did not reach the tool: it went to the view tools (held Space, the
     /// middle button), or with Cmd/Ctrl held to the selection tool the session lends. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
@@ -563,6 +576,22 @@ pub(crate) mod testutil {
         let id = d.alloc_id();
         d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art())).unwrap();
         (d, id)
+    }
+
+    /// Adds `path` to `d`'s first layer, on top, as a guide object (a path made into a guide).
+    pub fn add_guide_object(d: &mut Document, path: craft_geom::PathData) -> NodeId {
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut n = Node::path(id, path, Appearance::default_art());
+        if let vectorcraft_doc::NodeKind::Path { guide, .. } = &mut n.kind {
+            *guide = true;
+        }
+        d.insert(Some(l), usize::MAX, n).unwrap();
+        id
+    }
+
+    /// `c` with the guides hidden (View → Hide Guides).
+    pub fn guides_hidden<'a>(c: &ToolContext<'a>) -> ToolContext<'a> {
+        ToolContext { guides: false, guides_visible: false, ..*c }
     }
 
     /// Puts `key`, centered on (100, 100), in a blend on top of `d`'s first layer, aligned to a
@@ -959,6 +988,28 @@ pub(crate) mod testutil {
 
     pub fn changing_layout_inputs() -> std::sync::RwLockWriteGuard<'static, ()> {
         LAYOUT_INPUTS.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    thread_local! {
+        /// What [`hold_outside_inputs`] holds on this thread.
+        pub static HELD_OUTSIDE_INPUTS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Lets the outside inputs of this thread's measurements change again once dropped.
+    pub struct HeldOutsideInputs(());
+
+    impl Drop for HeldOutsideInputs {
+        fn drop(&mut self) {
+            HELD_OUTSIDE_INPUTS.set(None);
+        }
+    }
+
+    /// Holds [`crate::select::outside_inputs`] as they are on this thread, for tests that count what
+    /// a [`crate::select::PreviewMemo`] keeps: tests run in parallel, and a font change or a placed
+    /// file read in another one must not drop it.
+    pub fn hold_outside_inputs() -> HeldOutsideInputs {
+        HELD_OUTSIDE_INPUTS.set(Some(crate::select::outside_inputs()));
+        HeldOutsideInputs(())
     }
 }
 

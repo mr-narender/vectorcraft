@@ -95,7 +95,7 @@ pub(crate) fn home_key(app: &VectorcraftApp) -> (Option<u64>, usize) {
 /// and Preferences › General › Show The Home Screen When No Documents Are Open is on (#394). Off,
 /// an app with no document shows an empty window, and the Home button still opens the screen.
 pub(crate) fn home_showing(app: &VectorcraftApp) -> bool {
-    app.ui.home.is_some() || (app.session.active().is_none() && app.session.prefs.show_home_screen)
+    app.ui.home == Some(home_key(app)) || (app.session.active().is_none() && app.session.prefs.show_home_screen)
 }
 
 /// A label the layout writes itself, in the UI language: `{app}` is filled in before the lookup
@@ -151,6 +151,8 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     (s.tool_id(), crate::panel_docking::panels_shown(app), crate::doc_windows::current(app)).hash(&mut h);
     (&app.ui.open_panel, crate::panel_docking::menu_key(&app.ui)).hash(&mut h);
     app.view().map(|v| (v.rotation.to_bits(), v.artboard)).hash(&mut h);
+    // A drawing tool's value box opened or closed by a click or Escape, which Select All, Copy, Cut and Paste act on.
+    crate::canvas::value_box::menu_key(app).hash(&mut h);
     (app.any_dialog_open(), recording_shortcut(app), app.ui.palette_open, app.ui.home.is_some()).hash(&mut h);
     (crate::i18n::current().code(), plugin_revision(), crate::scripts_menu::revision(), crate::dialogs::proof_setup::saved_revision()).hash(&mut h);
     hash_listed_names(&app.ui, &mut h);
@@ -159,6 +161,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     // What the in-window labels read.
     let (prefs, v) = (&s.prefs, &app.ui.view);
     (prefs.font_preview, prefs.font_samples_on_white, prefs.font_names_in_english, crate::workspaces::current_name(&app.ui)).hash(&mut h);
+    prefs.repeat_options_on_make.hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
     (v.live_paint_gaps, v.curvature_comb, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
@@ -1265,6 +1268,14 @@ mod tests {
         (app, ctx)
     }
 
+    #[test]
+    fn repeat_options_on_make_changes_the_menu_rows_key() {
+        let (mut app, _) = app_with_document();
+        let before = rows_key(&app, None);
+        app.session.execute("prefs.set", &json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        assert_ne!(rows_key(&app, None), before);
+    }
+
     /// An app with a document and its window's keymap. The fonts and plug-ins the tree lists are the whole process's, so
     /// each test that uses it runs in a process of its own ([`crate::testing::in_own_process`]).
     fn settled_app() -> (VectorcraftApp, egui::Context) {
@@ -1316,8 +1327,8 @@ mod tests {
         app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
         refresh(&mut app, &ctx);
         assert_eq!(counts(&app), (states + 2, trees, layouts), "a command runs the states alone");
-        let undo = app.session.active().and_then(|d| d.history.undo.last()).map(|h| format!("Undo {}", h.label));
-        assert_eq!(labels(&app, "edit.undo"), [undo.clone(), undo], "Edit › Undo names the command in both bars");
+        let undo = Some("Undo Fill Color 2 Objects".to_string());
+        assert_eq!(labels(&app, "edit.undo"), [undo.clone(), undo], "Edit › Undo names the command and its objects in both bars");
         assert_ne!(app.menus.laid.revision(), patched, "the in-window bar draws the new name");
 
         // The shortcut in the frame right after a selection change, with no frame between them.

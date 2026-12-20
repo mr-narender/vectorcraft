@@ -8,7 +8,10 @@
 //! - **Paint**: colours, gradients (stops resampled to a common set when their counts differ),
 //!   opacity, stroke weight, dashes, miter limit, width profiles and the pen pressure, tilt,
 //!   bearing, rotation and wheel that brushes read interpolate; what can't
-//!   (caps, joins, brushes, fonts, symbols, text content) switches halfway. Between two paths or
+//!   (caps, joins, brushes, fonts, symbols, text content) switches halfway. A fill with a color or
+//!   gradient against no fill keeps its paint at every step. A front key's stroke against a back
+//!   key's stroke with no paint is drawn at every step as it is, its weight growing from 0; a back
+//!   key's stroke against a front key's stroke with no paint is not drawn. Between two paths or
 //!   compound paths of which one is a single point, the point takes the other key's fills and
 //!   strokes, keeping its own painted ones where both keys paint, and the steps are plain paths.
 //! - **Groups** pair their children in stacking order; the children one group has more of grow
@@ -20,6 +23,7 @@
 //!   or replaced; then a path whose anchors the keys sit on (`key_anchors`). Steps follow it by
 //!   arc length; Align to Path turns them to its direction.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
 
@@ -31,7 +35,7 @@ use vectorcraft_color::{Color, Gradient, GradientMethod, GradientPaint, Gradient
 use crate::appearance::{
     AngleProfile, Appearance, AppearanceItem, Dash, LineCap, LineJoin, PressureProfile, StrokeGradientMode, StrokeLayer, WidthProfile,
 };
-use crate::live::{BlendOrientation, BlendSpacing, BlendSpec};
+use crate::live::{BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec};
 use crate::node::{LiveShape, Node, NodeId, NodeKind};
 use crate::text::TextObject;
 
@@ -237,7 +241,8 @@ fn lerp_gradient(a: &GradientPaint, b: &GradientPaint, t: f32) -> Option<Gradien
 }
 
 /// Interpolate paints: solid↔solid, gradients of one kind (stops resampled to a common set),
-/// solid↔gradient; otherwise switch halfway.
+/// solid↔gradient; otherwise switch halfway. Blend steps keep a color or gradient against no
+/// paint before they get here ([`lerp_appearance`]).
 pub fn lerp_paint(a: &Paint, b: &Paint, t: f32) -> Paint {
     match (a, b) {
         // Two tints of one swatch blend into tints of that swatch (a spot stays a spot on export).
@@ -261,6 +266,29 @@ pub fn lerp_paint(a: &Paint, b: &Paint, t: f32) -> Paint {
         }
         _ => (if t < 0.5 { a } else { b }).clone(),
     }
+}
+
+/// For a step at `t` strictly between the keys, the side of a pair of paints that draws a color or
+/// gradient while the other side has no paint: `Some(Side::A)` or `Some(Side::B)`. `None` at the
+/// keys themselves (`t` of 0 or 1), when both or neither paint, or when the painted side is a
+/// pattern, which [`lerp_paint`] still switches halfway.
+fn painted_against_none(a: &Paint, b: &Paint, t: f64) -> Option<Side> {
+    let draws = |p: &Paint| matches!(p, Paint::Solid { .. } | Paint::Gradient(_));
+    if !(t > 0.0 && t < 1.0) {
+        return None;
+    }
+    match (a, b) {
+        (Paint::None, y) if draws(y) => Some(Side::B),
+        (x, Paint::None) if draws(x) => Some(Side::A),
+        _ => None,
+    }
+}
+
+/// One of the two keys of a pair: `A` is the back key and `B` the front key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    A,
+    B,
 }
 
 /// Interpolate dash patterns. A solid stroke counts as the other's pattern with its gaps closed,
@@ -718,8 +746,164 @@ fn lerp_stroke(
     o.wheel = lerp_pressure(x.wheel.as_ref(), y.wheel.as_ref(), t);
 }
 
+/// The paint a stroke was given: its `plate_source` when a separation plate replaced its paint
+/// (an overprinting ink that the plate does not print has no paint there), else its paint.
+fn source_paint(s: &StrokeLayer) -> &Paint {
+    s.plate_source.as_deref().unwrap_or(&s.paint)
+}
+
+/// The paint a fill was given: its `plate_source` when a separation plate cleared its paint, else
+/// its paint.
+fn fill_source(f: &crate::appearance::FillLayer) -> &Paint {
+    f.plate_source.as_deref().unwrap_or(&f.paint)
+}
+
+/// The paint of `ap`'s top stroke as [`source_paint`] reads it, or no paint without a stroke.
+fn top_stroke_source(ap: &Appearance) -> Paint {
+    ap.stroke().map_or(Paint::None, |s| source_paint(s).clone())
+}
+
+/// The paint of `ap`'s top fill as [`fill_source`] reads it, or no paint without a fill.
+fn top_fill_source(ap: &Appearance) -> Paint {
+    ap.fill().map_or(Paint::None, |f| fill_source(f).clone())
+}
+
+/// Put each fill or stroke that step `out` at `t` copies from one key ([`lerp_appearance`]) on
+/// the side of the contents it has on that key. The other rows stay on their side, and the rows
+/// of each side keep their order. When the keys' stacks differ, a moved fill goes right above the
+/// top fill of its side (under every row without one) and a moved stroke over every row.
+fn keep_contents_sides(out: &mut Appearance, a: &Appearance, b: &Appearance, t: f64) {
+    // Each row's place: whether it is above the contents, then its order on that side. Row `i` is
+    // at `2 * i + 1`, so a moved row can go right above it or under every row.
+    let at = out.contents_at();
+    let start: Vec<(bool, usize)> = (0..out.items.len()).map(|i| (i >= at, 2 * i + 1)).collect();
+    let mut places = start.clone();
+    // A back key's stroke is hidden instead of copied.
+    let stroke_side = |x: &Paint, y: &Paint| painted_against_none(x, y, t).filter(|side| *side == Side::B);
+    if appearance_stacks_match(a, b) {
+        for (i, (place, (x, y))) in places.iter_mut().zip(a.items.iter().zip(&b.items)).enumerate() {
+            let side = match (x, y) {
+                (AppearanceItem::Fill(x), AppearanceItem::Fill(y)) => painted_against_none(fill_source(x), fill_source(y), t),
+                (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => stroke_side(source_paint(x), source_paint(y)),
+                _ => None,
+            };
+            match side {
+                Some(Side::A) => place.0 = i >= a.contents_at(),
+                Some(Side::B) => place.0 = i >= b.contents_at(),
+                None => {}
+            }
+        }
+    } else {
+        let sides = [
+            (true, painted_against_none(&top_fill_source(a), &top_fill_source(b), t)),
+            (false, stroke_side(&top_stroke_source(a), &top_stroke_source(b))),
+        ];
+        for (is_fill, side) in sides {
+            let Some(side) = side else { continue };
+            let source = if side == Side::A { a } else { b };
+            let top = |ap: &Appearance| ap.items.iter().rposition(|item| item.is_fill() == is_fill);
+            if let (Some(row), Some(from)) = (top(out), top(source))
+                && let Some(place) = places.get_mut(row)
+                && place.0 != (from >= source.contents_at())
+            {
+                // The top fill stays over the other fills, under the strokes above them, and the
+                // top stroke goes over every row.
+                let above = !place.0;
+                let fill_below = start.iter().zip(&out.items).rfind(|(other, item)| other.0 == above && item.is_fill());
+                *place = (above, if is_fill { fill_below.map_or(0, |(other, _)| other.1 + 1) } else { usize::MAX });
+            }
+        }
+    }
+    if places == start {
+        return;
+    }
+    let mut rows: Vec<_> = places.into_iter().zip(std::mem::take(&mut out.items)).collect();
+    rows.sort_by_key(|(place, _)| *place);
+    let count = rows.iter().filter(|((above, _), _)| !above).count();
+    out.items = rows.into_iter().map(|(_, item)| item).collect();
+    out.set_contents_at(count);
+}
+
+/// Set `o` to the front key's stroke `y` against a back key's stroke with no paint: every step
+/// draws `y` (paint, caps, joins, dashes, arrowheads, brush and profile) at `t` of its weight.
+/// `closure` is whether `y`'s key runs on open, mixed or closed subpaths.
+fn grow_stroke(o: &mut StrokeLayer, y: &StrokeLayer, t: f64, closure: StrokeClosure) {
+    *o = y.clone();
+    o.width = y.width * t;
+    // An open key's strokes ignore their `profile_start` (see `lerp_appearance_prepared`).
+    if closure == StrokeClosure::Open {
+        o.profile_start = 0.0;
+    }
+}
+
+/// Clear the paint of a step's stroke `o` whose front key's stroke has no paint: the back key's
+/// painted stroke is not drawn on the steps.
+fn hide_stroke(o: &mut StrokeLayer) {
+    o.paint = Paint::None;
+    o.plate_source = None;
+}
+
+/// Whether step stroke `s` (appearance item `item`) draws in the composite: [`paints`], with the
+/// paint a separation plate cleared ([`source_paint`]), so arrowheads keep their contours on
+/// every plate.
+fn draws_in_composite(item: &AppearanceItem, s: &StrokeLayer) -> bool {
+    item.visible() && !source_paint(s).is_none() && item.opacity() > 0.0 && s.width > 0.0
+}
+
+/// The key that supplies a step's arrowhead, with that key's stroke's `end_arrow_subpath`.
+type HeadSource = (Side, Option<usize>);
+
+/// The keys that supply the arrowheads of a step's strokes.
+#[derive(Default)]
+struct HeadSources {
+    /// The start and the end head that place the step's contours, which all its strokes share.
+    start: Option<HeadSource>,
+    end: Option<HeadSource>,
+    /// The end head of each stroke that has one, drawn or not, with the stroke's index in the stack.
+    ends: Vec<(usize, HeadSource)>,
+}
+
+/// Find the key that supplies each drawn arrowhead end. When both keys supply the same end,
+/// use the key nearer in the color transition (`tc`) because all strokes share one contour order.
+fn stroke_sources(a: &Appearance, b: &Appearance, out: &Appearance, tc: f64) -> HeadSources {
+    let near = if tc < 0.5 { Side::A } else { Side::B };
+    let mut heads = HeadSources::default();
+    let mut add = |i: usize, item: &AppearanceItem, stroke: &StrokeLayer, side| {
+        let source = (side, stroke.end_arrow_subpath);
+        let drawn = draws_in_composite(item, stroke);
+        if drawn && stroke.start_arrow.is_some() && (heads.start.is_none() || side == near) {
+            heads.start = Some(source);
+        }
+        if stroke.end_arrow.is_some() {
+            if drawn && (heads.end.is_none() || side == near) {
+                heads.end = Some(source);
+            }
+            heads.ends.push((i, source));
+        }
+    };
+    if appearance_stacks_match(a, b) {
+        for (i, ((item, x), y)) in out.items.iter().zip(&a.items).zip(&b.items).enumerate() {
+            if let (AppearanceItem::Stroke(stroke), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) = (item, x, y) {
+                let side = painted_against_none(source_paint(x), source_paint(y), tc);
+                add(i, item, stroke, if side == Some(Side::B) { Side::B } else { near });
+            }
+        }
+    } else {
+        let side = painted_against_none(&top_stroke_source(a), &top_stroke_source(b), tc);
+        let top = out.items.iter().rposition(|item| !item.is_fill());
+        for (i, item) in out.items.iter().enumerate() {
+            if let AppearanceItem::Stroke(stroke) = item {
+                add(i, item, stroke, if Some(i) == top && side == Some(Side::B) { Side::B } else { near });
+            }
+        }
+    }
+    heads
+}
+
 /// Interpolate appearance stacks: item by item when their structure matches, else the top fill
-/// and stroke only (on the structure of the nearer key).
+/// and stroke only (on the structure of the nearer key). A fill with a color or gradient against
+/// no fill is kept as it is. A front key's painted stroke against no stroke paint is kept with its
+/// weight growing from 0, and a back key's painted stroke against no paint is not drawn.
 pub fn lerp_appearance(a: &Appearance, b: &Appearance, t: f64) -> Appearance {
     lerp_appearance_with_closure(a, b, t, (StrokeClosure::Closed, StrokeClosure::Closed))
 }
@@ -728,6 +912,16 @@ fn clear_profile_start(ap: &mut Appearance) {
     for it in &mut ap.items {
         if let AppearanceItem::Stroke(s) = it {
             s.profile_start = 0.0;
+        }
+    }
+}
+
+/// Forget the contours that `ap`'s strokes name for their end arrowheads: they count another
+/// path's contours.
+fn clear_end_arrow_subpath(ap: &mut Appearance) {
+    for it in &mut ap.items {
+        if let AppearanceItem::Stroke(s) = it {
+            s.end_arrow_subpath = None;
         }
     }
 }
@@ -742,9 +936,13 @@ fn lerp_profile_start(a: f64, b: f64, t: f64) -> f64 {
 }
 
 fn lerp_appearance_with_closure(a: &Appearance, b: &Appearance, t: f64, closure: (StrokeClosure, StrokeClosure)) -> Appearance {
-    lerp_appearance_prepared(a, b, t, closure, &[])
+    let mut out = lerp_appearance_prepared(a, b, t, closure, &[]);
+    keep_contents_sides(&mut out, a, b, t);
+    out
 }
 
+/// [`lerp_appearance`] with the keys' prepared `profiles`, before [`keep_contents_sides`] moves
+/// any row: matching stacks keep their row order.
 fn lerp_appearance_prepared(
     a: &Appearance,
     b: &Appearance,
@@ -764,11 +962,21 @@ fn lerp_appearance_prepared(
             let prep = profiles.get(idx).and_then(|p| p.as_ref());
             match (it, x, y) {
                 (AppearanceItem::Fill(o), AppearanceItem::Fill(x), AppearanceItem::Fill(y)) => {
-                    o.paint = lerp_paint(&x.paint, &y.paint, tf);
-                    o.opacity = lerp_f32(x.opacity, y.opacity, tf);
+                    match painted_against_none(fill_source(x), fill_source(y), t) {
+                        Some(Side::A) => *o = x.clone(),
+                        Some(Side::B) => *o = y.clone(),
+                        None => {
+                            o.paint = lerp_paint(&x.paint, &y.paint, tf);
+                            o.opacity = lerp_f32(x.opacity, y.opacity, tf);
+                        }
+                    }
                 }
                 (AppearanceItem::Stroke(o), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => {
-                    lerp_stroke(o, x, y, t, closure, prep);
+                    match painted_against_none(source_paint(x), source_paint(y), t) {
+                        Some(Side::B) => grow_stroke(o, y, t, closure.1),
+                        Some(Side::A) => hide_stroke(o),
+                        None => lerp_stroke(o, x, y, t, closure, prep),
+                    }
                 }
                 _ => {}
             }
@@ -776,10 +984,59 @@ fn lerp_appearance_prepared(
         return out;
     }
     let (fa, fb) = (a.fill_paint(), b.fill_paint());
-    if !(fa.is_none() && fb.is_none()) {
-        out.set_fill(lerp_paint(&fa, &fb, tf));
+    match painted_against_none(&top_fill_source(a), &top_fill_source(b), t) {
+        Some(side) => {
+            let painted = if side == Side::A { a } else { b };
+            if let Some(src) = painted.fill().cloned() {
+                match out.fill_mut() {
+                    Some(f) => *f = src,
+                    None => {
+                        let source_index = painted.items.iter().rposition(|item| matches!(item, AppearanceItem::Fill(_)));
+                        let k = out.contents_at();
+                        // The fill goes under the strokes of its side.
+                        if source_index.is_some_and(|i| i < painted.contents_at()) {
+                            out.items.insert(0, AppearanceItem::Fill(src));
+                            out.set_contents_at(k + 1);
+                        } else {
+                            out.items.insert(k, AppearanceItem::Fill(src));
+                        }
+                    }
+                }
+            }
+        }
+        None if !(fa.is_none() && fb.is_none()) => out.set_fill(lerp_paint(&fa, &fb, tf)),
+        None => {}
     }
     let (sa, sb) = (a.stroke_paint(), b.stroke_paint());
+    match painted_against_none(&top_stroke_source(a), &top_stroke_source(b), t) {
+        Some(Side::B) => {
+            if let Some(src) = b.stroke() {
+                match out.stroke_mut() {
+                    Some(s) => grow_stroke(s, src, t, closure.1),
+                    None => {
+                        let mut s = src.clone();
+                        grow_stroke(&mut s, src, t, closure.1);
+                        let source_index = b.items.iter().rposition(|item| matches!(item, AppearanceItem::Stroke(_)));
+                        if source_index.is_some_and(|i| i < b.contents_at()) {
+                            let k = out.contents_at();
+                            out.items.insert(k, AppearanceItem::Stroke(s));
+                            out.set_contents_at(k + 1);
+                        } else {
+                            out.items.push(AppearanceItem::Stroke(s));
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        Some(Side::A) => {
+            if let Some(s) = out.stroke_mut() {
+                hide_stroke(s);
+            }
+            return out;
+        }
+        None => {}
+    }
     if !(sa.is_none() && sb.is_none()) {
         out.set_stroke(lerp_paint(&sa, &sb, tf));
         let w = a.stroke_width() + (b.stroke_width() - a.stroke_width()) * t;
@@ -816,8 +1073,12 @@ fn blend_retains_interpolated_brush_plate_paint() {
     assert_eq!(source_at(&a, &b), expected, "the top stroke blends even when the stacks differ");
     let ordinary = make(magenta, None);
     assert!(source_at(&ordinary, &ordinary).is_none());
+    // Against a key with no stroke, a front key's stroke is copied with its plate source, and a
+    // back key's stroke is not drawn.
     let unpaired = Appearance::default();
-    assert_eq!(source_at(&a, &unpaired).as_ref(), Some(&cyan));
+    assert_eq!(source_at(&unpaired, &a).as_ref(), Some(&cyan));
+    let hidden = lerp_appearance(&a, &unpaired, 0.25);
+    assert!(hidden.stroke_paint().is_none() && hidden.stroke().is_some_and(|s| s.plate_source.is_none()));
 }
 
 // =====================================================================================
@@ -855,7 +1116,7 @@ pub fn lerp_affine(x: Affine, y: Affine, t: f64) -> Affine {
 // =====================================================================================
 
 /// How much two lengths or costs may differ, relative to the larger, and still count as equal in
-/// [`grow`] and [`best_rotation`]. Measuring a curve's length, or the anchors of a scaled copy,
+/// [`grow_by`] and [`best_rotation`]. Measuring a curve's length, or the anchors of a scaled copy,
 /// gives values that differ in their last digits, and those must not decide which segment or
 /// start wins.
 const NEAR_TIE: f64 = 1e-6;
@@ -875,7 +1136,7 @@ fn first_near_least(values: &[f64]) -> Option<usize> {
     values.iter().position(|&v| v.is_finite() && !clearly_above(v, least))
 }
 
-/// The accuracy [`grow`] measures segment `c`'s length to: a fixed fraction of its control
+/// The accuracy [`grow_by`] measures segment `c`'s length to: a fixed fraction of its control
 /// polygon's length, so a scaled copy measures in proportion. A segment too short or too long
 /// for that to be a normal number is measured to 1e-4 pt.
 fn arclen_accuracy(c: CubicBez) -> f64 {
@@ -888,21 +1149,30 @@ fn segment_length(c: CubicBez) -> f64 {
     c.arclen(arclen_accuracy(c))
 }
 
+/// [`grow_by`] with no parts given.
+#[cfg(test)]
+fn grow(sp: &mut SubPath, n: usize) {
+    grow_by(sp, n, None);
+}
+
 /// Grow a subpath to `n` anchors (at most 20,000 more) by splitting its segments into parts of
 /// equal length, each new anchor going to the segment whose parts are longest, so they spread
 /// evenly along it. Segments whose parts are equally long, within [`NEAR_TIE`], take new anchors
-/// in order, the first one first, so a scaled copy grows the same way.
-fn grow(sp: &mut SubPath, n: usize) {
+/// in order, the first one first, so a scaled copy grows the same way. When `given` lists one
+/// count of at least 1 per segment and those counts add the anchors needed, each segment is split
+/// into that many parts instead. Returns the parts each segment was split into, or nothing when no
+/// segment was split.
+fn grow_by(sp: &mut SubPath, n: usize, given: Option<&[u32]>) -> Vec<u32> {
     let n = n.min(sp.anchors.len() + 20_000);
     if sp.anchors.len() >= n {
-        return;
+        return vec![];
     }
-    let Some(last) = sp.anchors.last().copied() else { return };
+    let Some(last) = sp.anchors.last().copied() else { return vec![] };
     if sp.segment_count() == 0 {
         while sp.anchors.len() < n {
             sp.anchors.push(Anchor::corner(last.p));
         }
-        return;
+        return vec![];
     }
     // A segment whose length overflows counts as length 0: it takes new anchors only when every
     // segment does, and then it is cut at equal parameter steps without measuring it again.
@@ -912,17 +1182,29 @@ fn grow(sp: &mut SubPath, n: usize) {
             if length.is_finite() { length } else { 0.0 }
         })
         .collect();
-    let mut parts = vec![1usize; lens.len()];
-    // Each segment's part length, negated so the longest is the least.
-    let mut longest = Vec::with_capacity(lens.len());
-    for _ in sp.anchors.len()..n {
-        longest.clear();
-        longest.extend(lens.iter().zip(&parts).map(|(l, &k)| -(l / k as f64)));
-        let seg = first_near_least(&longest).unwrap_or(0);
-        if let Some(k) = parts.get_mut(seg) {
-            *k += 1;
+    let added = n - sp.anchors.len();
+    let fits = |given: &[u32]| {
+        given.len() == lens.len()
+            && given.iter().all(|&k| k >= 1)
+            && given.iter().map(|&k| k as usize - 1).fold(0usize, usize::saturating_add) == added
+    };
+    let parts: Vec<usize> = match given.filter(|g| fits(g)) {
+        Some(given) => given.iter().map(|&k| k as usize).collect(),
+        None => {
+            let mut parts = vec![1usize; lens.len()];
+            // Each segment's part length, negated so the longest is the least.
+            let mut longest = Vec::with_capacity(lens.len());
+            for _ in 0..added {
+                longest.clear();
+                longest.extend(lens.iter().zip(&parts).map(|(l, &k)| -(l / k as f64)));
+                let seg = first_near_least(&longest).unwrap_or(0);
+                if let Some(k) = parts.get_mut(seg) {
+                    *k += 1;
+                }
+            }
+            parts
         }
-    }
+    };
     // Split from the last segment back, so the segments before keep their indices. Each split
     // cuts the first of `left` equal lengths off what remains of the segment.
     for (seg, &k) in parts.iter().enumerate().rev() {
@@ -940,6 +1222,7 @@ fn grow(sp: &mut SubPath, n: usize) {
             sp.insert_anchor(at, t);
         }
     }
+    parts.into_iter().map(|k| u32::try_from(k).unwrap_or(u32::MAX)).collect()
 }
 
 /// Run open subpath `open` from its end nearer the start of `closed`, each measured within its
@@ -1249,6 +1532,17 @@ fn exact_dashes_allow_turn(node: &Node, path: &PathData) -> bool {
         let offsets = dash_offsets(dash, Orient { start: 1.0, reversed: true, ..Orient::default() }, lengths);
         dash_phases_agree(lengths, period) && dash_phases_agree(&offsets, period)
     })
+}
+
+/// Whether `path`, drawn the other way, can keep `node`'s end arrowheads, which become start
+/// arrowheads: those go on the first contour, so all of them must be on one contour now.
+fn end_arrowheads_allow_turn(node: &Node, path: &PathData) -> bool {
+    let lines = path.subpaths.iter().filter(|sp| crate::arrow::has_line(sp)).count();
+    let mut ends = node.appearance.items.iter().filter_map(|item| match item {
+        AppearanceItem::Stroke(stroke) if stroke.end_arrow.is_some() => Some(stroke.end_arrow_index(lines)),
+        _ => None,
+    });
+    ends.next().is_none_or(|first| ends.all(|end| end == first))
 }
 
 /// Required dash offsets, using the same arithmetic for the guard and the stroke transform.
@@ -1587,6 +1881,59 @@ fn best_rotation(a: &SubPath, b: &SubPath) -> usize {
     least(&tries, &costs)
 }
 
+/// How the closed contours of two keys are matched, in the order the contours pair: as a stored
+/// match ([`BlendSpec::matches`]) says while its picked starts, anchor counts, drawn winding,
+/// normalization, and fold hold, else by [`grow_by`] and [`best_rotation`]. Every match used is recorded in `used`.
+#[derive(Debug, Default)]
+struct Matcher<'a> {
+    stored: BTreeMap<u32, &'a BlendMatch>,
+    used: Vec<BlendMatch>,
+    /// The drawn anchor counts of every contour pair visited.
+    layout: Vec<[u32; 2]>,
+    /// The path member IDs for the same traversal when pairing groups.
+    members: Vec<[Option<NodeId>; 2]>,
+}
+
+/// Anchor counts as a [`BlendMatch`] records them.
+fn match_counts(drawn: [usize; 2]) -> [u32; 2] {
+    drawn.map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+impl<'a> Matcher<'a> {
+    /// Indexes stored matches by contour, keeping the first entry for duplicates.
+    fn with_stored(contours: &'a [BlendMatch]) -> Self {
+        let mut matcher = Self::default();
+        for contour in contours {
+            matcher.stored.entry(contour.contour).or_insert(contour);
+        }
+        matcher
+    }
+
+    /// Records the next pair of contours, matched or not, and returns its place.
+    fn begin(&mut self, drawn: [usize; 2], members: Option<[Option<NodeId>; 2]>) -> u32 {
+        let at = u32::try_from(self.layout.len()).unwrap_or(u32::MAX);
+        self.layout.push(match_counts(drawn));
+        self.members.extend(members);
+        at
+    }
+
+    /// The stored match for contour pair `at` with the same picked starts, counts, winding,
+    /// normalization, and fold.
+    fn next(
+        &self,
+        at: u32,
+        picked: [Option<u32>; 2],
+        anchors: [u32; 2],
+        winding: [i8; 2],
+        reversed: bool,
+        fold: Option<BlendFold>,
+    ) -> Option<&'a BlendMatch> {
+        self.stored.get(&at).copied().filter(|m| {
+            m.picked == picked && m.anchors == anchors && m.winding.is_none_or(|old| old == winding) && m.reversed == reversed && m.fold == fold
+        })
+    }
+}
+
 /// Two paths prepared for interpolation: subpaths paired in order, with equal anchor counts,
 /// closed ones with the same winding, and matching start points.
 #[derive(Clone, Debug)]
@@ -1597,6 +1944,8 @@ pub struct PathPair {
     orient: (Orient, Orient),
     /// How many subpaths each path has of its own, before the shorter one is padded.
     counts: (usize, usize),
+    /// The subpaths of each path that its arrowheads are placed among ([`crate::arrow::has_line`]).
+    lines: (Box<[usize]>, Box<[usize]>),
 }
 
 impl PathPair {
@@ -1607,10 +1956,18 @@ impl PathPair {
     /// the other key matches it unless its end was picked too. Each turned key reverses as a whole.
     pub fn new(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>)) -> Self {
         let (la, lb) = (starts.0.and_then(|s| locate(a, s)), starts.1.and_then(|s| locate(b, s)));
-        Self::with_open_turns(a, b, starts, open_key_turns(a, b, la, lb))
+        Self::with_open_turns(a, b, starts, open_key_turns(a, b, la, lb), None, &mut Matcher::default())
     }
 
-    fn with_open_turns(a: &PathData, b: &PathData, starts: (Option<usize>, Option<usize>), open_turns: Option<(bool, bool)>) -> Self {
+    /// Prepare the contours with the chosen open directions and any group member IDs.
+    fn with_open_turns(
+        a: &PathData,
+        b: &PathData,
+        starts: (Option<usize>, Option<usize>),
+        open_turns: Option<(bool, bool)>,
+        members: Option<[Vec<NodeId>; 2]>,
+        matcher: &mut Matcher<'_>,
+    ) -> Self {
         let (la, lb) = (starts.0.and_then(|s| locate(a, s)), starts.1.and_then(|s| locate(b, s)));
         let n = a.subpaths.len().max(b.subpaths.len());
         let ca = a.bounds().map(|r| r.center()).unwrap_or_default();
@@ -1619,7 +1976,10 @@ impl PathPair {
         let (mut va, mut vb) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let mut orient = (Orient::default(), Orient::default());
         for i in 0..n {
-            let (mut sa, mut sb) = match (a.subpaths.get(i), b.subpaths.get(i)) {
+            let (a_contour, b_contour) = (a.subpaths.get(i), b.subpaths.get(i));
+            let drawn = [a_contour, b_contour].map(|p| p.map_or(0, |p| p.anchors.len()));
+            let at = matcher.begin(drawn, members.as_ref().map(|ids| ids.each_ref().map(|side| side.get(i).copied())));
+            let (mut sa, mut sb) = match (a_contour, b_contour) {
                 (Some(x), Some(y)) => (x.clone(), y.clone()),
                 (Some(x), None) => (x.clone(), degenerate(x, cb)),
                 (None, Some(y)) => (degenerate(y, ca), y.clone()),
@@ -1659,31 +2019,45 @@ impl PathPair {
             // change the steps. A key that is a single point is not folded: it takes the other key's
             // segments below.
             let folded = can_align && sa.closed != sb.closed && sa.anchors.len() > 1 && sb.anchors.len() > 1;
-            if folded {
+            let fold = if folded {
                 if !sa.closed {
                     if ka.is_none() {
                         face_start(&mut sa, &mut oa, &sb);
                     }
                     out_and_back(&mut sa);
                     oa.fold = Some(0.0);
-                }
-                if !sb.closed {
+                    Some(BlendFold::First(oa.reversed))
+                } else {
                     if kb.is_none() {
                         face_start(&mut sb, &mut ob, &sa);
                     }
                     out_and_back(&mut sb);
                     ob.fold = Some(0.0);
+                    Some(BlendFold::Second(ob.reversed))
                 }
-            }
+            } else {
+                None
+            };
             // A point supplies neither a winding nor a start for the other contour to match.
             let align_closed = can_align && sa.closed && sb.closed && (folded || (sa.anchors.len() > 2 && sb.anchors.len() > 2));
-            if align_closed && !folded && (sa.area() * sb.area()) < 0.0 {
+            let area = |p: &SubPath, folded_side: bool| if align_closed && !folded_side { p.area() } else { 0.0 };
+            let areas = [area(&sa, matches!(fold, Some(BlendFold::First(_)))), area(&sb, matches!(fold, Some(BlendFold::Second(_))))];
+            let winding = areas.map(|a| (a > 0.0) as i8 - (a < 0.0) as i8);
+            let reversed = (areas[0] * areas[1]) < 0.0;
+            if reversed {
                 ob.reverse();
                 reverse_closed(&mut sb);
             }
-            let m = sa.anchors.len().max(sb.anchors.len());
-            grow(&mut sa, m);
-            grow(&mut sb, m);
+            let drawn = [sa.anchors.len(), sb.anchors.len()];
+            let m = drawn[0].max(drawn[1]);
+            // Closed contours gain anchors as their stored match says, and the parts they are split
+            // into go with the match. A picked start stays first, so only its parts are stored.
+            let matched = align_closed && !explicit;
+            let anchors = match_counts(drawn);
+            let picked = [ka, kb].map(|k| k.map(|k| u32::try_from(k).unwrap_or(u32::MAX)));
+            let stored = if align_closed { matcher.next(at, picked, anchors, winding, reversed, fold) } else { None };
+            let given = stored.map(|s| s.parts.as_slice());
+            let parts = (grow_by(&mut sa, m, given.filter(|_| drawn[0] < drawn[1])), grow_by(&mut sb, m, given.filter(|_| drawn[1] < drawn[0])));
             // `grow` adds at most 20,000 anchors: a side still short then gets anchors of no
             // length at its end, so that pairing the anchors drops none of the other side's.
             pad(&mut sa, m);
@@ -1708,8 +2082,25 @@ impl PathPair {
                 }
                 (None, None) => {}
             }
-            if align_closed && !explicit {
-                let r = best_rotation(&sa, &sb);
+            let parts = if drawn[0] < drawn[1] { parts.0 } else { parts.1 };
+            if matched || (align_closed && !parts.is_empty()) {
+                // A stored start indexes the anchors after its stored splits.
+                let stored = stored.filter(|m| matched && m.parts == parts && (drawn[0] == drawn[1] || !parts.is_empty()));
+                let r = if matched {
+                    stored.map(|m| m.start as usize).filter(|&s| s < sb.anchors.len()).unwrap_or_else(|| best_rotation(&sa, &sb))
+                } else {
+                    0
+                };
+                matcher.used.push(BlendMatch {
+                    contour: at,
+                    picked,
+                    anchors,
+                    start: u32::try_from(r).unwrap_or(0),
+                    reversed,
+                    winding: Some(winding),
+                    fold,
+                    parts,
+                });
                 if r != 0 && (ob.closed || ob.fold.is_some()) {
                     ob.rotate(arc_fraction(&sb, r));
                 }
@@ -1737,31 +2128,62 @@ impl PathPair {
             va.push(sa);
             vb.push(sb);
         }
-        Self { a: va, b: vb, orient, counts: (a.subpaths.len(), b.subpaths.len()) }
+        let lines = |p: &PathData| p.subpaths.iter().enumerate().filter(|(_, sp)| crate::arrow::has_line(sp)).map(|(i, _)| i).collect();
+        Self { a: va, b: vb, orient, counts: (a.subpaths.len(), b.subpaths.len()), lines: (lines(a), lines(b)) }
     }
 
-    /// The order, as indices into [`Self::at`]'s subpaths, in which a step lists its subpaths so
-    /// that the arrowheads of the key whose stroke it copies (`a` while `tc` is before halfway,
-    /// else `b`) stay on the subpaths of that key they were drawn on; `None` for the order they
-    /// have. `heads`: whether that stroke has a start and an end arrowhead. A stroke draws its
-    /// start head on the first subpath and its end head on the last. A key whose open subpaths
-    /// were all reversed had its heads swapped ([`reorient_strokes`]), so its subpaths are listed
-    /// in reverse order. Subpaths added for the other key's extra ones go after the key's own,
-    /// or before its last one when there is an end head; with one subpath of its own and only an
-    /// end head, they go first.
-    fn step_order(&self, tc: f64, heads: (bool, bool)) -> Option<Vec<usize>> {
-        let (start, end) = heads;
-        let (o, own) = if tc < 0.5 { (self.orient.0, self.counts.0) } else { (self.orient.1, self.counts.1) };
-        let (n, own) = (self.len(), own.min(self.len()));
-        if !(start || end) || own == 0 {
-            return None;
+    /// How many contours `side`'s key has, and whether its stroke runs along them the other way
+    /// (its arrowheads swapped, see [`reorient_strokes`]).
+    fn own_contours(&self, side: Side) -> (usize, bool) {
+        let (orient, count) = match side {
+            Side::A => (self.orient.0, self.counts.0),
+            Side::B => (self.orient.1, self.counts.1),
+        };
+        (count.min(self.len()), orient.reversed && !orient.closed && orient.fold.is_none())
+    }
+
+    /// The contour the start (`end == false`) or end arrowhead of the step is on: the one it is
+    /// drawn on in the key that supplies it.
+    fn head_contour(&self, (side, end_subpath): HeadSource, end: bool) -> Option<usize> {
+        let lines = if side == Side::A { &self.lines.0 } else { &self.lines.1 };
+        if end == self.own_contours(side).1 {
+            return lines.first().copied();
         }
-        let mut order: Vec<usize> = if o.reversed && !o.closed && o.fold.is_none() { (0..own).rev().collect() } else { (0..own).collect() };
-        match order.pop() {
-            Some(last) if end && own > 1 => order.extend((own..n).chain([last])),
-            Some(only) if end && !start => order.extend((own..n).chain([only])),
-            Some(last) => order.extend([last].into_iter().chain(own..n)),
-            None => {}
+        end_subpath.and_then(|i| lines.get(i)).or(lines.last()).copied()
+    }
+
+    /// Where the contour with the end arrowhead of `end` is among the lines of a step, its contours
+    /// listed in `order` and `drawn` telling which of them are lines: what its strokes'
+    /// `end_arrow_subpath` is, `None` for the last one.
+    fn end_arrow_subpath(&self, end: HeadSource, order: Option<&[usize]>, drawn: &[bool]) -> Option<usize> {
+        let contour = self.head_contour(end, true)?;
+        let is_line = |i: &usize| drawn.get(*i).copied().unwrap_or(false);
+        let listed: Vec<usize> = match order {
+            Some(order) => order.iter().copied().filter(is_line).collect(),
+            None => (0..drawn.len()).filter(is_line).collect(),
+        };
+        listed.iter().position(|&i| i == contour).filter(|i| i + 1 < listed.len())
+    }
+
+    /// Reorder the step's subpaths to put each arrowhead on its source key's contour.
+    /// When both ends need the same contour, the start takes priority: that contour goes first, and
+    /// the step's strokes name it for their end head ([`StrokeLayer::end_arrow_subpath`]).
+    fn step_order(&self, start: Option<HeadSource>, end: Option<HeadSource>) -> Option<Vec<usize>> {
+        let source = start.or(end)?;
+        let n = self.len();
+        let (own, reversed) = self.own_contours(source.0);
+        let mut order: Vec<usize> = if reversed { (0..own).rev().collect() } else { (0..own).collect() };
+        order.extend(own..n);
+        if let Some(first) = start.and_then(|s| self.head_contour(s, false))
+            && let Some(index) = order.iter().position(|&i| i == first)
+        {
+            order[..=index].rotate_right(1);
+        }
+        if let Some(last) = end.and_then(|e| self.head_contour(e, true))
+            && let Some(index) = order.iter().position(|&i| i == last)
+            && !(start.is_some() && index == 0)
+        {
+            order[index..].rotate_left(1);
         }
         order.iter().copied().ne(0..n).then_some(order)
     }
@@ -1974,9 +2396,8 @@ pub struct Lerp {
     b: Node,
     closure: (StrokeClosure, StrokeClosure),
     shape: Shape,
-    /// The key (0 = `a`, 1 = `b`) whose contours every step's arrowheads go on: the key that is not
-    /// a single point when the other one is ([`is_point_key`]); `None`: the nearer key's.
-    heads_from: Option<f64>,
+    /// Use this key's contours for both arrowhead ends when the other key is a single point.
+    heads_from: Option<Side>,
     profiles: Vec<Option<PreparedProfile>>,
 }
 
@@ -2093,9 +2514,9 @@ fn lerp_stroke_reach(x: &StrokeLayer, y: &StrokeLayer) -> f64 {
 /// paint from their paths. Stacks of the same structure interpolate row by row, so each pair of
 /// stroke rows reaches as far as [`lerp_stroke_reach`] says; a pair of rows that no step paints
 /// ([`never_paints`]) adds nothing. Other stacks keep the nearer key's rows and interpolate only
-/// the top stroke. Two top strokes can extend the reach beyond either key's painted rows. A lone
-/// top stroke keeps its style at a reduced weight on its key's half and has no paint on the other
-/// half, so its own reach is enough.
+/// the top stroke. Two top strokes can extend the reach beyond either key's painted rows. A top
+/// stroke against no stroke paint is either drawn as it is at a reduced weight or not drawn at all,
+/// so its own reach is enough.
 fn step_stroke_reach(a: &Appearance, b: &Appearance) -> f64 {
     let same = a.items.len() == b.items.len()
         && a.items.iter().zip(&b.items).all(|(x, y)| {
@@ -2255,17 +2676,34 @@ fn point_paint_pairs(point: &Appearance, shape: &Appearance) -> impl Iterator<It
 /// in stroked steps and none of them gains the point's fill. Where both keys paint fills (or
 /// strokes), the point's painted ones replace `shape`'s painted ones in order (its first painted
 /// stroke the first painted stroke of `shape`, and so on), so their colors and weights still
-/// interpolate.
+/// interpolate. A replaced stroke's end arrowhead goes on the subpath that `shape`'s stroke names,
+/// because the steps have `shape`'s contours.
 fn paint_like(point: &mut Appearance, shape: &Appearance) {
     let mut items = shape.items.clone();
     for (slot, index) in point_paint_pairs(point, shape) {
         items[slot] = point.items[index].clone();
+        if let (AppearanceItem::Stroke(own), AppearanceItem::Stroke(replaced)) = (&mut items[slot], &shape.items[slot]) {
+            own.end_arrow_subpath = replaced.end_arrow_subpath;
+        }
     }
     point.items = items;
 }
 
 fn center_of(n: &Node) -> Point {
     n.geometric_bounds().map(|b| b.center()).unwrap_or_default()
+}
+
+/// One path member ID per contour, in the order [`node_path`] flattens them.
+fn contour_members(n: &Node) -> Vec<NodeId> {
+    match &n.kind {
+        NodeKind::Path { path, .. } => vec![n.id; path.subpaths.len()],
+        NodeKind::Compound { children, .. } => children
+            .iter()
+            .filter_map(|c| c.path_data().map(|path| (c.id, path.subpaths.len())))
+            .flat_map(|(id, count)| std::iter::repeat_n(id, count))
+            .collect(),
+        _ => vec![],
+    }
 }
 
 impl Lerp {
@@ -2285,6 +2723,12 @@ impl Lerp {
 
     /// Prepare `a` → `b`; `starts` as in [`PathPair::new`].
     pub fn new(a: &Node, b: &Node, starts: (Option<usize>, Option<usize>)) -> Self {
+        Self::matched(a, b, starts, false, &mut Matcher::default())
+    }
+
+    /// [`Self::new`], with the closed contours' starts from `matcher`. Inside a group, record
+    /// which path members were paired so a reorder invalidates the layout.
+    fn matched(a: &Node, b: &Node, starts: (Option<usize>, Option<usize>), in_group: bool, matcher: &mut Matcher<'_>) -> Self {
         let mut shape = match (&a.kind, &b.kind) {
             (NodeKind::Group { children: ca, clip: k1 }, NodeKind::Group { children: cb, clip: k2 })
                 if k1 == k2 && !(*k1 && ca.len() != cb.len()) =>
@@ -2296,9 +2740,9 @@ impl Lerp {
                 let at = |s: Option<(usize, usize)>, i: usize| s.filter(|s| s.0 == i).map(|s| s.1);
                 let children = (0..n)
                     .filter_map(|i| match (ca.get(i), cb.get(i)) {
-                        (Some(x), Some(y)) => Some(Lerp::new(x, y, (at(sa, i), at(sb, i)))),
-                        (Some(x), None) => Some(Lerp::new(x, &collapsed(x, ob), (at(sa, i), at(sa, i)))),
-                        (None, Some(y)) => Some(Lerp::new(&collapsed(y, oa), y, (at(sb, i), at(sb, i)))),
+                        (Some(x), Some(y)) => Some(Lerp::matched(x, y, (at(sa, i), at(sb, i)), true, matcher)),
+                        (Some(x), None) => Some(Lerp::matched(x, &collapsed(x, ob), (at(sa, i), at(sa, i)), true, matcher)),
+                        (None, Some(y)) => Some(Lerp::matched(&collapsed(y, oa), y, (at(sb, i), at(sb, i)), true, matcher)),
                         (None, None) => None,
                     })
                     .collect();
@@ -2355,11 +2799,26 @@ impl Lerp {
                         // endpoint pick sets its own key's direction, never the other's safety.
                         let allow = |turn: bool, node: &Node, path: &PathData, pick| {
                             turn && (picked_open_end(path, pick).is_some()
-                                || (compatible(node, path.subpaths.len()) && exact_dashes_allow_turn(node, path)))
+                                || (compatible(node, path.subpaths.len())
+                                    && end_arrowheads_allow_turn(node, path)
+                                    && exact_dashes_allow_turn(node, path)))
                         };
                         (allow(ta, a, &pa, la), allow(tb, b, &pb, lb))
                     });
-                    Shape::Path { pair: PathPair::with_open_turns(&pa, &pb, starts, open_turns), rules: (ra, rb), members: ma.zip(mb) }
+                    // Members of groups and compound paths can be reordered without changing the
+                    // layout, so the contours record which member they came from.
+                    let compound = |n: &Node| matches!(n.kind, NodeKind::Compound { .. });
+                    let contour_members = (in_group || compound(a) || compound(b)).then(|| {
+                        let mut ids = [contour_members(a), contour_members(b)];
+                        ids[0].truncate(pa.subpaths.len());
+                        ids[1].truncate(pb.subpaths.len());
+                        ids
+                    });
+                    Shape::Path {
+                        pair: PathPair::with_open_turns(&pa, &pb, starts, open_turns, contour_members, matcher),
+                        rules: (ra, rb),
+                        members: ma.zip(mb),
+                    }
                 }
                 _ => Shape::Other,
             },
@@ -2390,7 +2849,7 @@ impl Lerp {
                     paint_like(&mut a.appearance, &b.appearance);
                     closure.0 = closure.1;
                     rules.0 = rules.1;
-                    Some(1.0)
+                    Some(Side::B)
                 }
                 (false, true) => {
                     if closure.1 == StrokeClosure::Open {
@@ -2399,7 +2858,7 @@ impl Lerp {
                     paint_like(&mut b.appearance, &a.appearance);
                     closure.1 = closure.0;
                     rules.1 = rules.0;
-                    Some(0.0)
+                    Some(Side::A)
                 }
                 _ => None,
             };
@@ -2418,6 +2877,7 @@ impl Lerp {
     pub fn at_eased(&self, t: f64, tc: f64) -> Node {
         let (a, b) = (&self.a, &self.b);
         let base = if t < 0.5 { a } else { b };
+        let mut appearance = lerp_appearance_prepared(&a.appearance, &b.appearance, tc, self.closure, &self.profiles);
         let mut n = match &self.shape {
             Shape::Group { children, clip } => {
                 let mut g =
@@ -2443,17 +2903,15 @@ impl Lerp {
             }
             Shape::Path { pair, rules, members } => {
                 let mut path = pair.at(t);
-                // The step's strokes take their arrowheads from this key's.
-                let strokes = if tc < 0.5 { a } else { b }.appearance.items.iter().filter_map(|it| match it {
-                    AppearanceItem::Stroke(s) => Some(s),
-                    _ => None,
-                });
-                let heads = strokes.fold((false, false), |(s, e), st| (s || st.start_arrow.is_some(), e || st.end_arrow.is_some()));
-                let order = pair.step_order(self.heads_from.unwrap_or(tc), heads);
+                let drawn: Vec<bool> = path.subpaths.iter().map(crate::arrow::has_line).collect();
+                let sources = stroke_sources(&a.appearance, &b.appearance, &appearance, tc);
+                let heads = (sources.start.is_some(), sources.end.is_some());
+                let from = |(side, sub): HeadSource| (self.heads_from.unwrap_or(side), sub);
+                let mut order = pair.step_order(sources.start.map(from), sources.end.map(from));
                 let rule = if t < 0.5 { rules.0 } else { rules.1 };
                 // A step of one subpath is a plain path, even between compound paths of one member.
-                match members {
-                    Some((ma, mb)) if pair.len() > 1 => compound(path, rule, if t < 0.5 { ma } else { mb }, pair.len(), order.as_deref(), heads),
+                let n = match members {
+                    Some((ma, mb)) if pair.len() > 1 => compound(path, rule, if t < 0.5 { ma } else { mb }, pair.len(), &mut order, heads),
                     _ => {
                         if let Some(order) = &order {
                             path.subpaths = reordered(std::mem::take(&mut path.subpaths), order);
@@ -2464,7 +2922,15 @@ impl Lerp {
                         }
                         n
                     }
+                };
+                // Each stroke names its end head's contour where the step could not list it last.
+                clear_end_arrow_subpath(&mut appearance);
+                for (i, source) in sources.ends {
+                    if let Some(AppearanceItem::Stroke(stroke)) = appearance.items.get_mut(i) {
+                        stroke.end_arrow_subpath = pair.end_arrow_subpath(from(source), order.as_deref(), &drawn);
+                    }
                 }
+                n
             }
             Shape::LiveRect(parts) => {
                 let (x, y) = &**parts;
@@ -2537,14 +3003,16 @@ impl Lerp {
                     *live = None;
                 }
                 // A copy's members are new objects too.
-                for c in n.children_mut().into_iter().flatten() {
-                    zero_ids(Arc::make_mut(c));
-                }
+                zero_ids(&mut n);
                 n
             }
         };
         n.id = NodeId(0);
-        n.appearance = lerp_appearance_prepared(&a.appearance, &b.appearance, tc, self.closure, &self.profiles).into();
+        // The rows of a step with no contents row (a path) stay in order.
+        if n.contents_label().is_some() {
+            keep_contents_sides(&mut appearance, &a.appearance, &b.appearance, tc);
+        }
+        n.appearance = appearance.into();
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
         n.visible = true;
@@ -2556,6 +3024,7 @@ impl Lerp {
 
 /// `n` and its descendants with id 0 (generated objects).
 fn zero_ids(n: &mut Node) {
+    n.resolve_blend_matches();
     n.id = NodeId(0);
     for c in n.children_mut().into_iter().flatten() {
         zero_ids(Arc::make_mut(c));
@@ -2573,8 +3042,9 @@ fn reordered(subs: Vec<SubPath>, order: &[usize]) -> Vec<SubPath> {
 /// for a stroke with the start and end arrowheads `heads`), each member keeps its own subpaths,
 /// listed in that order, and the members are listed by the first of their subpaths in it, except
 /// that the member holding the first subpath of `order` goes first when there is a start head
-/// and the one holding its last goes last when there is an end head.
-fn compound(path: PathData, rule: FillRule, counts: &[usize], total: usize, order: Option<&[usize]>, heads: (bool, bool)) -> Node {
+/// and the one holding its last goes last when there is an end head. `order` then lists the
+/// subpaths as the members do.
+fn compound(path: PathData, rule: FillRule, counts: &[usize], total: usize, order: &mut Option<Vec<usize>>, heads: (bool, bool)) -> Node {
     let counts: Vec<usize> = if compound_counts_fit(counts, total) { counts.to_vec() } else { vec![1; total] };
     let mut subs = path.subpaths.into_iter();
     let mut members: Vec<Vec<SubPath>> = counts.iter().map(|&c| subs.by_ref().take(c).collect()).collect();
@@ -2587,7 +3057,9 @@ fn compound(path: PathData, rule: FillRule, counts: &[usize], total: usize, orde
             }
         }
         let mut index = 0;
-        let mut ranked: Vec<((u8, usize), Vec<SubPath>)> = members
+        /// A member's subpaths, each with its place in `order`.
+        type Placed = Vec<(usize, SubPath)>;
+        let mut ranked: Vec<((u8, usize), Placed)> = members
             .into_iter()
             .map(|member| {
                 let mut own: Vec<(usize, SubPath)> = member
@@ -2610,11 +3082,12 @@ fn compound(path: PathData, rule: FillRule, counts: &[usize], total: usize, orde
                 } else {
                     1
                 };
-                ((place, first), own.into_iter().map(|s| s.1).collect())
+                ((place, first), own)
             })
             .collect();
         ranked.sort_by_key(|m| m.0);
-        members = ranked.into_iter().map(|m| m.1).collect();
+        *order = ranked.iter().flat_map(|m| &m.1).filter_map(|s| order.get(s.0).copied()).collect();
+        members = ranked.into_iter().map(|m| m.1.into_iter().map(|s| s.1).collect()).collect();
     }
     let children = members.into_iter().map(|own| Arc::new(Node::path(NodeId(0), PathData::new(own), Appearance::default()))).collect();
     Node::new(NodeId(0), NodeKind::Compound { children, rule })
@@ -2668,9 +3141,46 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
     for (r, u) in o.runs.iter_mut().zip(middles) {
         let (Some(rx), Some(ry)) = (run_at(x, u), run_at(y, u)) else { continue };
         let (sx, sy) = (&rx.style, &ry.style);
-        r.style.fill = lerp_paint(&sx.fill, &sy.fill, tf);
-        r.style.stroke = lerp_paint(&sx.stroke, &sy.stroke, tf);
-        r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
+        // A fill or stroke against no paint follows `lerp_appearance`'s rule: the fill is kept,
+        // the front key's stroke grows from no weight, and the back key's stroke is not drawn.
+        match painted_against_none(sx.fill_plate_source.as_deref().unwrap_or(&sx.fill), sy.fill_plate_source.as_deref().unwrap_or(&sy.fill), tc) {
+            Some(side) => {
+                let from = if side == Side::A { sx } else { sy };
+                r.style.fill = from.fill.clone();
+                r.style.fill_plate_source = from.fill_plate_source.clone();
+                r.style.overprint_fill = from.overprint_fill;
+                r.style.fill_source_inks = from.fill_source_inks.clone();
+            }
+            None => r.style.fill = lerp_paint(&sx.fill, &sy.fill, tf),
+        }
+        match painted_against_none(
+            sx.stroke_plate_source.as_deref().unwrap_or(&sx.stroke),
+            sy.stroke_plate_source.as_deref().unwrap_or(&sy.stroke),
+            tc,
+        ) {
+            Some(Side::B) => {
+                r.style.stroke = sy.stroke.clone();
+                r.style.stroke_plate_source = sy.stroke_plate_source.clone();
+                r.style.stroke_width = sy.stroke_width * t;
+                r.style.stroke_cap = sy.stroke_cap;
+                r.style.stroke_join = sy.stroke_join;
+                r.style.stroke_miter_limit = sy.stroke_miter_limit;
+                r.style.stroke_dash = sy.stroke_dash.clone();
+                r.style.stroke_align = sy.stroke_align;
+                r.style.overprint_stroke = sy.overprint_stroke;
+                r.style.stroke_source_inks = sy.stroke_source_inks.clone();
+            }
+            Some(Side::A) => {
+                r.style.stroke = Paint::None;
+                r.style.stroke_plate_source = None;
+                r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
+                r.style.stroke_source_inks = Default::default();
+            }
+            None => {
+                r.style.stroke = lerp_paint(&sx.stroke, &sy.stroke, tf);
+                r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
+            }
+        }
         let size = lerp_f64(sx.size, sy.size, t);
         resized |= size != r.style.size;
         r.style.size = size;
@@ -2696,7 +3206,8 @@ pub fn lerp_node(a: &Node, b: &Node, t: f64) -> Node {
 /// tints of the same swatch by their tints, RGB by its 0 to 255 values over 256, CMYK and gray by
 /// their percentages, and colors in different spaces (or Lab) by the difference of their RGB
 /// values over 255. A solid paint against no paint, or anything that isn't solid, differs by 0:
-/// [`lerp_paint`] switches such paints halfway rather than mixing them.
+/// the steps keep a solid paint against no paint as it is ([`lerp_appearance`]), and
+/// [`lerp_paint`] switches other such pairs halfway rather than mixing them.
 fn paint_difference(x: &Paint, y: &Paint) -> f64 {
     let (Paint::Solid { color: p, swatch: sp, tint: tp }, Paint::Solid { color: q, swatch: sq, tint: tq }) = (x, y) else {
         return 0.0;
@@ -3753,6 +4264,17 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
     let stroke_cost = |x: &StrokeLayer, y: &StrokeLayer| {
         let nx = x.profile.as_ref().map_or(0, |p| p.points.len());
         let ny = y.profile.as_ref().map_or(0, |p| p.points.len());
+        // A stroke against a stroke with no paint is not interpolated: the front key's stroke is
+        // copied whole into every step, and a back key's stroke is hidden in the nearer key's row.
+        match painted_against_none(source_paint(x), source_paint(y), 0.5) {
+            // An open front key blended with a closed one runs its stroke out and back, doubling it.
+            Some(Side::B) => {
+                let folds = closure.1 == StrokeClosure::Open && closure.0 != StrokeClosure::Open;
+                return profile_tuple_weight(if folds { ny.saturating_mul(2) } else { ny });
+            }
+            Some(Side::A) => return profile_tuple_weight(nx.max(ny)),
+            None => {}
+        }
         let sum = nx.saturating_add(ny);
         if sum <= 2 * MAX_BLEND_PROFILE_POINTS {
             return 0;
@@ -3795,10 +4317,19 @@ fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClo
                 _ => 0,
             })
             .sum()
-    } else if let (Some(x), Some(y)) = (a.stroke(), b.stroke()) {
-        stroke_cost(x, y)
     } else {
-        0
+        // A front key's stroke against a back key with no stroke row is not interpolated: it is
+        // copied whole (out and back when an open key blends with a closed one) or switched in
+        // halfway.
+        match (a.stroke(), b.stroke()) {
+            (Some(x), Some(y)) => stroke_cost(x, y),
+            (None, Some(y)) => {
+                let ny = y.profile.as_ref().map_or(0, |p| p.points.len());
+                let folds = closure.1 == StrokeClosure::Open && closure.0 != StrokeClosure::Open;
+                profile_tuple_weight(if folds { ny.saturating_mul(2) } else { ny })
+            }
+            _ => 0,
+        }
     }
 }
 
@@ -3984,6 +4515,109 @@ fn smooth_color_settled(a: &Node, b: &Node, length: f64, color: f64) -> bool {
     }
 }
 
+/// True when any ID is zero or repeats.
+pub(crate) fn ambiguous_ids(ids: impl IntoIterator<Item = NodeId>) -> bool {
+    let mut seen = HashSet::new();
+    ids.into_iter().any(|id| id == NodeId(0) || !seen.insert(id))
+}
+
+/// Look up matches by unambiguous ordered key IDs, keeping the first entry for duplicate stored
+/// pairs. Generated copies can have ambiguous key IDs. Use a complete match list by position
+/// for those keys, or ignore an incomplete list.
+fn stored_matches<'a>(keys: &'a [Arc<Node>], spec: &'a BlendSpec) -> impl Fn(usize) -> Option<&'a BlendPairMatches> {
+    let ambiguous = !spec.matches.is_empty() && ambiguous_ids(keys.iter().map(|key| key.id));
+    let by_position = ambiguous && spec.matches.len() == keys.len().saturating_sub(1);
+    let mut index = HashMap::new();
+    if !ambiguous {
+        index.reserve(spec.matches.len());
+        for pair in &spec.matches {
+            index.entry(pair.keys).or_insert(pair);
+        }
+    }
+    move |i| {
+        if by_position {
+            return spec.matches.get(i);
+        }
+        if ambiguous {
+            return None;
+        }
+        let (a, b) = (keys.get(i)?, keys.get(i + 1)?);
+        index.get(&[a.id, b.id]).copied()
+    }
+}
+
+/// Whether stored member IDs still describe the keys' members: equal lists, or lists of the same
+/// length when the keys' path members have zero or repeated IDs, as in a generated copy.
+fn same_members(a: &Node, b: &Node, stored: &[[Option<NodeId>; 2]], current: &[[Option<NodeId>; 2]]) -> bool {
+    if stored == current {
+        return true;
+    }
+    if stored.len() != current.len() {
+        return false;
+    }
+    // Count path nodes, since several contours of one path legitimately share its ID.
+    let member_ids: HashSet<_> = current.iter().flatten().flatten().copied().collect();
+    let mut ids = Vec::new();
+    for key in [a, b] {
+        key.walk(&mut |node| {
+            if node.path_data().is_some() && member_ids.contains(&node.id) {
+                ids.push(node.id);
+            }
+        });
+    }
+    ambiguous_ids(ids)
+}
+
+/// Prepare a pair of keys and record its matches. If the traversal finds a different layout or
+/// different group members, prepare the entire pair again with fresh matches.
+fn matched_pair<'a>(a: &Node, b: &Node, starts: (Option<usize>, Option<usize>), stored: Option<&'a BlendPairMatches>) -> (Lerp, Matcher<'a>) {
+    let stored = stored.filter(|pair| !pair.layout.is_empty() && !pair.contours.is_empty());
+    let mut matcher = stored.map_or_else(Matcher::default, |pair| Matcher::with_stored(&pair.contours));
+    let mut lerp = Lerp::matched(a, b, starts, false, &mut matcher);
+    if stored.is_some_and(|pair| pair.layout != matcher.layout || !same_members(a, b, &pair.members, &matcher.members)) {
+        matcher = Matcher::default();
+        lerp = Lerp::matched(a, b, starts, false, &mut matcher);
+    }
+    (lerp, matcher)
+}
+
+/// The member IDs of the `new` copies of the `old` keys of `pair`, taken by position from the
+/// actual contour traversal, which can skip incompatible members or include collapsed
+/// counterparts. Returns `None` if the pair does not describe the old keys, or the copies have
+/// another layout.
+pub(crate) fn remapped_members(
+    old: [&Node; 2],
+    new: [&Node; 2],
+    starts: (Option<usize>, Option<usize>),
+    pair: &BlendPairMatches,
+) -> Option<Vec<[Option<NodeId>; 2]>> {
+    let walked = |[a, b]: [&Node; 2]| {
+        let mut matcher = Matcher::with_stored(&pair.contours);
+        let _ = Lerp::matched(a, b, starts, false, &mut matcher);
+        (matcher.layout == pair.layout).then_some(matcher.members)
+    };
+    let members = walked(old).filter(|members| same_members(old[0], old[1], &pair.members, members))?;
+    walked(new).filter(|copied| copied.len() == members.len())
+}
+
+/// How a blend of `keys` matches each pair of neighboring keys' closed contours, for
+/// [`BlendSpec::matches`]. Keep the stored matches while the layout, group member order, drawn winding,
+/// normalization, and fold hold. Find the best match for the rest. Empty when no pair has closed
+/// contours to match.
+pub fn blend_matches(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<BlendPairMatches> {
+    let stored = stored_matches(keys, spec);
+    let matches: Vec<BlendPairMatches> = keys
+        .windows(2)
+        .enumerate()
+        .map(|(i, pair)| {
+            let ids = [pair[0].id, pair[1].id];
+            let (_, matcher) = matched_pair(&pair[0], &pair[1], (spec.start(i), spec.start(i + 1)), stored(i));
+            BlendPairMatches { keys: ids, layout: matcher.layout, members: matcher.members, contours: matcher.used }
+        })
+        .collect();
+    if matches.iter().all(|p| p.contours.is_empty()) { vec![] } else { matches }
+}
+
 /// Evaluate a blend: the keys and generated steps in paint order. The steps keep to
 /// [`MAX_BLEND_STEPS`] in all ([`blend_steps`]).
 pub fn blend_expand(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Node> {
@@ -4003,6 +4637,7 @@ pub(crate) fn blend_expand_with(keys: &[Arc<Node>], spec: &BlendSpec, reserve: O
     }
     let rail = Rail::new(keys, spec);
     let (counts, _) = StepCount::default().blend(keys, spec, rail.as_ref());
+    let stored = stored_matches(keys, spec);
     let mut out = Vec::new();
     for (i, a) in keys.iter().enumerate() {
         let mut key = (**a).clone();
@@ -4015,7 +4650,7 @@ pub(crate) fn blend_expand_with(keys: &[Arc<Node>], spec: &BlendSpec, reserve: O
         if n == 0 {
             continue;
         }
-        let lerp = Lerp::new(a, b, (spec.start(i), spec.start(i + 1)));
+        let (lerp, _) = matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i));
         let step_costs = reserve.map(|reserve| (reserve, [lerp.step_objects(false), lerp.step_objects(true)]));
         for j in 1..=n {
             // Even position of the step, then where the easing puts its shape and its colours.
@@ -4568,6 +5203,115 @@ mod tests {
     }
 
     #[test]
+    fn a_key_with_one_contour_keeps_both_arrowheads_on_it_among_added_contours() {
+        let both = || arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle));
+        let one = Node::path(NodeId(1), PathData::new(lines(100.0, 110.0, &[0.0])), both());
+        let three = Node::path(NodeId(2), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])), arrowed(None, None));
+        let want = arrowheads(&one);
+        // In front, behind, and turned by a picked end.
+        for starts in [(None, None), (Some(0), Some(1))] {
+            assert_same_arrowheads(&arrowheads(&Lerp::new(&three, &one, starts).at(1.0)), &want);
+        }
+        assert_same_arrowheads(&arrowheads(&Lerp::new(&one, &three, (None, None)).at(0.0)), &want);
+        let heads = arrowheads(&Lerp::new(&one, &three, (None, None)).at(0.25));
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads.iter().all(|h| h.1.y.abs() < 1e-9), "both heads are on the line at y = 0: {heads:?}");
+    }
+
+    /// A key whose own stroke names the contour of its end arrowhead, as an expanded step's does,
+    /// keeps both heads there, drawn either way and with an open lone anchor in front.
+    #[test]
+    fn a_key_whose_stroke_names_its_end_arrowheads_contour_keeps_the_heads_on_it() {
+        let other = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0, 60.0])), arrowed(None, None));
+        let key = |x0: f64, x1: f64, dot: bool| {
+            let mut ap = arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle));
+            ap.stroke_mut().unwrap().end_arrow_subpath = Some(0);
+            let mut subs = lines(x0, x1, &[0.0, 20.0, 40.0]);
+            if dot {
+                subs.insert(0, SubPath::new(vec![Anchor::corner(Point::new(x0, -20.0))], false));
+            }
+            Node::path(NodeId(2), PathData::new(subs), ap)
+        };
+        for (named, starts) in [
+            (key(100.0, 110.0, false), (None, None)),
+            (key(110.0, 100.0, false), (None, None)),
+            (key(100.0, 110.0, false), (Some(0), Some(1))),
+            (key(100.0, 110.0, true), (None, None)),
+        ] {
+            let want = arrowheads(&named);
+            assert!(want.len() == 2 && want.iter().all(|h| h.1.y == 0.0), "{want:?}");
+            assert_same_arrowheads(&arrowheads(&Lerp::new(&other, &named, starts).at(1.0)), &want);
+        }
+    }
+
+    /// A contour that the other key has without anchors is not in the steps, and their strokes do
+    /// not count it.
+    #[test]
+    fn a_contour_left_out_of_the_steps_does_not_move_a_named_end_arrowhead() {
+        let mut subs = lines(0.0, 10.0, &[0.0, 20.0, 40.0]);
+        subs[0].anchors.clear();
+        let a = Node::path(NodeId(1), PathData::new(subs), arrowed(None, None));
+        let mut ap = arrowed(None, Some(Arrowhead::Triangle));
+        // The step lists the contour of the front stroke's head last, and the other one names its own.
+        let mut over = ap.stroke().unwrap().clone();
+        over.end_arrow_subpath = Some(1);
+        ap.items.push(AppearanceItem::Stroke(over));
+        ap.items.push(AppearanceItem::Stroke(ap.stroke().unwrap().clone()));
+        ap.stroke_mut().unwrap().end_arrow_subpath = None;
+        let b = Node::path(NodeId(2), PathData::new(lines(100.0, 110.0, &[0.0, 20.0, 40.0])), ap);
+        let step = Lerp::new(&a, &b, (None, None)).at(1.0);
+        let path = step.stroke_path().unwrap();
+        let tips: Vec<f64> = step.appearance.painted_strokes().flat_map(|s| crate::arrow::stroke_pieces(&path, s).heads).map(|h| h.tip.y).collect();
+        assert_eq!(tips, vec![40.0, 20.0, 40.0]);
+    }
+
+    /// Two strokes of a key whose end arrowheads are on different contours each keep theirs.
+    #[test]
+    fn strokes_with_end_arrowheads_on_different_contours_keep_each_on_its_own() {
+        let mut ap = arrowed(None, Some(Arrowhead::Triangle));
+        let mut over = ap.stroke().unwrap().clone();
+        (over.end_arrow, over.end_arrow_subpath) = (Some(Arrowhead::Diamond), Some(0));
+        ap.items.push(AppearanceItem::Stroke(over));
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])), ap.clone());
+        let b = Node::path(NodeId(2), PathData::new(lines(100.0, 110.0, &[0.0, 20.0])), ap);
+        let heads = |n: &Node| -> Vec<(Arrowhead, f64)> {
+            let path = n.stroke_path().unwrap();
+            n.appearance.painted_strokes().flat_map(|s| crate::arrow::stroke_pieces(&path, s).heads).map(|h| (h.kind, h.tip.y)).collect()
+        };
+        // Drawn the other way, a key would have both heads on its first contour, so it does not turn.
+        let mut back = b.clone();
+        for sp in back.path_data_mut().unwrap().subpaths.iter_mut() {
+            sp.anchors.reverse();
+        }
+        for (b, t, key) in [(&b, 0.0, &a), (&b, 1.0, &b), (&back, 1.0, &back)] {
+            let want = heads(key);
+            assert_eq!(want.len(), 2);
+            assert_eq!(heads(&Lerp::new(&a, b, (None, None)).at(t)), want, "at {t}");
+        }
+        // A hidden stroke keeps its contour for when it is shown.
+        let hide = |n: &Node, visible: bool| {
+            let mut n = n.clone();
+            n.appearance.stroke_mut().unwrap().visible = visible;
+            n
+        };
+        let step = Lerp::new(&hide(&a, false), &hide(&b, false), (None, None)).at(1.0);
+        assert_eq!(heads(&step).len(), 1);
+        assert_eq!(heads(&hide(&step, true)), heads(&b));
+    }
+
+    #[test]
+    fn a_compound_member_keeps_both_arrowheads_when_the_step_adds_a_member() {
+        let a = compound_lines(0.0, 10.0, &[&[0.0, 20.0], &[40.0]], arrowed(None, None));
+        let b = compound_lines(100.0, 110.0, &[&[0.0, 20.0]], arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle)));
+        let step = Lerp::new(&a, &b, (None, None)).at_eased(0.25, 0.75);
+        assert_eq!(step.children().unwrap().len(), 2, "the members stay");
+        let mut heads = arrowheads(&step);
+        heads.sort_by(|x, y| x.1.y.total_cmp(&y.1.y));
+        let ends: Vec<(Arrowhead, f64)> = heads.into_iter().map(|h| (h.0, h.1.y)).collect();
+        assert_eq!(ends, vec![(Arrowhead::Diamond, 0.0), (Arrowhead::Triangle, 20.0)]);
+    }
+
+    #[test]
     fn a_point_key_draws_the_other_keys_end_arrowhead_on_that_keys_last_contour() {
         let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0])), arrowed(None, Some(Arrowhead::Triangle)));
         let click = PathData::single(SubPath::polyline(&[Point::new(200.0, 10.0)], false));
@@ -4577,6 +5321,24 @@ mod tests {
         // The head stays on the line that starts at y 20, past halfway as before it.
         let subpaths = &step.path_data().unwrap().subpaths;
         assert!(subpaths.last().unwrap().anchors[0].p.y > subpaths[0].anchors[0].p.y, "{subpaths:?}");
+    }
+
+    /// The steps between a point and a key whose stroke names the contour of its end arrowhead keep
+    /// the head there on both sides of halfway, also where the point's own stroke is drawn.
+    #[test]
+    fn a_point_keys_stroke_draws_the_end_arrowhead_on_the_contour_the_other_key_names() {
+        let both = || arrowed(Some(Arrowhead::Diamond), Some(Arrowhead::Triangle));
+        let mut named = both();
+        named.stroke_mut().unwrap().end_arrow_subpath = Some(0);
+        let shape = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])), named);
+        // The point is level with the named line, so that line stays at y = 0 on every step.
+        let point = Node::path(NodeId(2), PathData::single(SubPath::polyline(&[Point::new(200.0, 0.0)], false)), both());
+        for (a, b) in [(&shape, &point), (&point, &shape)] {
+            for t in [0.25, 0.75] {
+                let heads = arrowheads(&Lerp::new(a, b, (None, None)).at(t));
+                assert!(heads.len() == 2 && heads.iter().all(|h| h.1.y.abs() < 1e-9), "at {t}: {heads:?}");
+            }
+        }
     }
 
     #[test]
@@ -4591,6 +5353,393 @@ mod tests {
             assert_eq!(step.path_data().unwrap().subpaths.len(), 1, "the step at {t} holds the line only");
             assert_eq!(arrowheads(&step).len(), 2, "the step at {t} draws both heads");
         }
+    }
+
+    /// A filled key blended into a stroked key in front: every step keeps the fill and draws the
+    /// front key's stroke at a weight growing from 0. With the stroke on the back key instead, the
+    /// steps keep the fill and draw no stroke. The keys themselves keep their own paint.
+    #[test]
+    fn a_fill_or_stroke_against_no_paint_keeps_its_paint() {
+        let red = Paint::solid(Color::rgb8(255, 0, 0));
+        let filled = Appearance::basic(red.clone(), Paint::None, 1.0);
+        let stroked = Appearance::basic(Paint::None, red.clone(), 4.0);
+        for t in [0.25, 0.75] {
+            let step = lerp_appearance(&filled, &stroked, t);
+            assert_eq!((step.fill_paint(), step.fill().map(|f| f.opacity)), (red.clone(), Some(1.0)), "fill at {t}");
+            assert_eq!(step.stroke_paint(), red, "stroke at {t}");
+            assert!((step.stroke_width() - 4.0 * t).abs() < 1e-12, "stroke weight at {t}: {}", step.stroke_width());
+            let swapped = lerp_appearance(&stroked, &filled, t);
+            assert_eq!(swapped.fill_paint(), red, "fill at {t} with the stroke behind");
+            assert!(swapped.stroke_paint().is_none(), "a back key's stroke is not drawn at {t}");
+        }
+        assert_eq!(lerp_appearance(&filled, &stroked, 0.0).stroke_paint(), Paint::None, "the back key keeps no stroke");
+        assert_eq!(lerp_appearance(&stroked, &filled, 1.0).stroke_paint(), Paint::None, "the front key keeps no stroke");
+        assert!(lerp_appearance(&stroked, &filled, 0.0).fill_paint().is_none(), "the back key keeps no fill");
+        // A pattern against no paint still switches halfway.
+        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let patterned = Appearance::basic(pattern.clone(), Paint::None, 1.0);
+        let empty = Appearance::basic(Paint::None, Paint::None, 1.0);
+        assert_eq!(lerp_appearance(&patterned, &empty, 0.25).fill_paint(), pattern);
+        assert!(lerp_appearance(&patterned, &empty, 0.75).fill_paint().is_none());
+    }
+
+    /// Stacks of different rows: a key with only a fill against a key in front with only a
+    /// stroke. Every step keeps the fill and copies the stroke row, caps and dashes included, at
+    /// a weight growing from 0; with the keys swapped the steps draw no stroke.
+    #[test]
+    fn a_lone_fill_and_a_lone_stroke_keep_their_rows() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let filled = Appearance { items: vec![AppearanceItem::Fill(crate::appearance::FillLayer::new(red.clone()))], ..Default::default() };
+        let mut row = StrokeLayer::new(blue.clone(), 4.0);
+        row.cap = LineCap::Round;
+        row.dash = Some(Dash { pattern: vec![6.0, 3.0], ..Default::default() });
+        let stroked = Appearance { items: vec![AppearanceItem::Stroke(row.clone())], ..Default::default() };
+        let step = lerp_appearance(&filled, &stroked, 0.25);
+        assert_eq!(step.fill_paint(), red);
+        let s = step.stroke().expect("the step has the stroke row");
+        assert_eq!((&s.paint, s.width, s.cap), (&blue, 1.0, LineCap::Round));
+        assert_eq!(s.dash, row.dash);
+        let swapped = lerp_appearance(&stroked, &filled, 0.25);
+        assert_eq!(swapped.fill_paint(), red);
+        assert!(swapped.stroke_paint().is_none(), "a back key's lone stroke is not drawn");
+        assert!(lerp_appearance(&stroked, &filled, 0.75).stroke_paint().is_none());
+    }
+
+    /// A front key's stroke copied whole against a back key's stroke with no paint is charged to
+    /// the step budget for its whole width profile, even where an interpolated pair is thinned,
+    /// twice when an open key's stroke runs out and back, and the back key's replaced profile is
+    /// not charged.
+    #[test]
+    fn a_copied_stroke_profile_is_charged_in_full() {
+        let n = 8 * MAX_BLEND_PROFILE_POINTS;
+        let points = (0..n).map(|i| (i as f64 / (n - 1) as f64, 1.0 + (i % 2) as f64, 1.0)).collect();
+        let mut front = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+        front.profile = Some(WidthProfile { points });
+        front.profile_start = 0.25;
+        let a = Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 2.0))], ..Default::default() };
+        let b = Appearance { items: vec![AppearanceItem::Stroke(front)], ..Default::default() };
+        let closed = (StrokeClosure::Closed, StrokeClosure::Closed);
+        assert_eq!(appearance_profile_weight(&a, &b, closed), profile_tuple_weight(n));
+        assert!(profile_tuple_weight(n) > 0);
+        // A back key with no stroke row at all is charged the same.
+        let filled = Appearance { items: vec![AppearanceItem::Fill(crate::appearance::FillLayer::new(Paint::None))], ..Default::default() };
+        assert_eq!(appearance_profile_weight(&filled, &b, closed), profile_tuple_weight(n));
+        // An open front key against a closed back key draws its profile out and back.
+        assert_eq!(appearance_profile_weight(&a, &b, (StrokeClosure::Closed, StrokeClosure::Open)), profile_tuple_weight(2 * n));
+        assert_eq!(
+            appearance_profile_weight(&a, &b, (StrokeClosure::Open, StrokeClosure::Closed)),
+            profile_tuple_weight(n),
+            "a closed front key does not fold"
+        );
+        // A profile short enough to cost nothing is charged once folding makes it longer than that.
+        let short = 2 * MAX_BLEND_PROFILE_POINTS - 1;
+        let mut folded = b.clone();
+        if let AppearanceItem::Stroke(s) = &mut folded.items[0]
+            && let Some(p) = &mut s.profile
+        {
+            p.points.truncate(short);
+        }
+        assert_eq!(appearance_profile_weight(&a, &folded, closed), 0);
+        let cost = appearance_profile_weight(&a, &folded, (StrokeClosure::Closed, StrokeClosure::Open));
+        assert!(cost > 0);
+        assert_eq!(cost, profile_tuple_weight(2 * short));
+        // The back key's unpainted profile is replaced on every step, so it costs nothing.
+        let (AppearanceItem::Stroke(dense), AppearanceItem::Stroke(plain)) = (&b.items[0], &a.items[0]) else { panic!("strokes") };
+        let mut back = dense.clone();
+        back.paint = Paint::None;
+        let mut front = plain.clone();
+        front.paint = Paint::solid(Color::BLACK);
+        let a = Appearance { items: vec![AppearanceItem::Stroke(back)], ..Default::default() };
+        let b = Appearance { items: vec![AppearanceItem::Stroke(front)], ..Default::default() };
+        assert_eq!(appearance_profile_weight(&a, &b, closed), 0);
+    }
+
+    /// A front key's stroke below its contents, copied into a step whose back key has no stroke
+    /// row, stays below the step's contents.
+    #[test]
+    fn a_copied_front_stroke_stays_below_contents() {
+        let fill = AppearanceItem::Fill(crate::appearance::FillLayer::new(Paint::solid(Color::WHITE)));
+        let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 4.0));
+        let a = Appearance { items: vec![fill.clone()], ..Default::default() };
+        let b = Appearance { items: vec![stroke, fill], contents_index: Some(1), ..Default::default() };
+        let step = lerp_appearance(&a, &b, 0.25);
+        let stroke_index = step.items.iter().rposition(|item| matches!(item, AppearanceItem::Stroke(_))).expect("the step has the stroke row");
+        assert!(stroke_index < step.contents_at(), "the copied stroke paints below the contents");
+    }
+
+    /// A fill copied from either key stays below the step's contents when it paints below the
+    /// source key's contents and the nearer key has no fill row.
+    #[test]
+    fn a_copied_fill_stays_below_contents() {
+        let fill = AppearanceItem::Fill(crate::appearance::FillLayer::new(Paint::solid(Color::rgb8(255, 0, 0))));
+        let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0));
+        let painted = Appearance { items: vec![fill, stroke.clone()], contents_index: Some(1), ..Default::default() };
+        let unfilled = Appearance { items: vec![stroke], ..Default::default() };
+        for (a, b, t) in [(&unfilled, &painted, 0.25), (&painted, &unfilled, 0.75)] {
+            let step = lerp_appearance(a, b, t);
+            let fill_index = step.items.iter().rposition(|item| matches!(item, AppearanceItem::Fill(_))).expect("the step has the fill row");
+            assert!(fill_index < step.contents_at(), "the copied fill paints below the contents at {t}");
+        }
+    }
+
+    /// A fill or stroke copied over a row with no paint goes to the side of the contents it has
+    /// on its own key, from above to below and back, whether or not the keys' stacks match. The
+    /// other rows keep their side and their order.
+    #[test]
+    fn a_copied_row_that_replaces_another_keeps_its_side_of_the_contents() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let fill = |p: &Paint| AppearanceItem::Fill(crate::appearance::FillLayer::new(p.clone()));
+        let stroke = |p: &Paint| AppearanceItem::Stroke(StrokeLayer::new(p.clone(), 4.0));
+        let none = Paint::None;
+        let rows = |items: &[AppearanceItem], below: usize| {
+            let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
+            ap.set_contents_at(below);
+            ap
+        };
+        // Each step's paints below the contents and above them.
+        let sides = |a: &Appearance, b: &Appearance, t: f64| {
+            let step = lerp_appearance(a, b, t);
+            let (below, above) = step.split_contents();
+            let paints = |items: &[AppearanceItem]| items.iter().map(|i| i.paint().clone()).collect::<Vec<_>>();
+            (paints(below), paints(above))
+        };
+        // Matching stacks.
+        let empty = rows(&[fill(&none), stroke(&none)], 0);
+        let filled = rows(&[fill(&red), stroke(&none)], 1);
+        assert_eq!(sides(&empty, &filled, 0.25), (vec![red.clone()], vec![none.clone()]));
+        assert_eq!(sides(&filled, &empty, 0.75), (vec![red.clone()], vec![none.clone()]));
+        let stroked = rows(&[fill(&none), stroke(&blue)], 2);
+        assert_eq!(sides(&empty, &stroked, 0.25), (vec![blue.clone()], vec![none.clone()]), "only the copied stroke moves");
+        let empty_below = rows(&[fill(&none), stroke(&none)], 2);
+        let filled_above = rows(&[fill(&red), stroke(&none)], 0);
+        assert_eq!(sides(&empty_below, &filled_above, 0.25), (vec![none.clone()], vec![red.clone()]), "from below to above");
+        // Different stacks: the nearer key has one more stroke on top of its fill.
+        let empty = rows(&[stroke(&none), fill(&none), stroke(&none)], 0);
+        assert_eq!(sides(&empty, &filled, 0.25), (vec![red.clone()], vec![none.clone(), none.clone()]));
+        assert_eq!(sides(&filled, &empty, 0.75), (vec![red], vec![none.clone(), none.clone()]));
+        assert_eq!(sides(&empty, &stroked, 0.25), (vec![blue.clone()], vec![none.clone(), none.clone()]));
+        let empty_below = rows(&[stroke(&none), fill(&none), stroke(&none)], 3);
+        let stroked_above = rows(&[fill(&none), stroke(&blue)], 0);
+        assert_eq!(sides(&empty_below, &stroked_above, 0.25), (vec![none.clone(), none.clone()], vec![blue.clone()]));
+        // A copied fill goes under the painted strokes of its side, whether it adds a row or
+        // moves one, and a moved stroke goes over the painted fills of its side.
+        let (red, below) = (Paint::solid(Color::rgb8(255, 0, 0)), |items: &[AppearanceItem]| rows(items, items.len()));
+        let both = below(&[fill(&red), stroke(&blue)]);
+        assert_eq!(sides(&below(&[stroke(&blue)]), &both, 0.25), (vec![red.clone(), blue.clone()], vec![]));
+        let unfilled = rows(&[stroke(&blue), fill(&none)], 1);
+        assert_eq!(sides(&unfilled, &both, 0.25), (vec![red.clone(), blue.clone()], vec![]));
+        // It stays over the other fills.
+        let green = Paint::solid(Color::rgb8(0, 255, 0));
+        let layered = rows(&[fill(&green), stroke(&blue), fill(&none)], 2);
+        assert_eq!(sides(&layered, &both, 0.25), (vec![green, red.clone(), blue.clone()], vec![]));
+        let unstroked = rows(&[stroke(&none), fill(&red)], 1);
+        let both_above = rows(&[fill(&red), stroke(&blue)], 0);
+        assert_eq!(sides(&unstroked, &both_above, 0.25), (vec![], vec![red, blue]));
+    }
+
+    /// The steps between two groups keep a copied stroke below the members, as the front group
+    /// paints it. Paths have no contents row, so steps that are paths keep their rows in order,
+    /// toward a group too.
+    #[test]
+    fn group_steps_keep_a_copied_stroke_below_the_members() {
+        let blue = Paint::solid(Color::rgb8(0, 0, 255));
+        let member = || Node::path(NodeId(3), PathData::new(lines(0.0, 10.0, &[0.0, 20.0])), Appearance::default());
+        let empty = Appearance::basic(Paint::None, Paint::None, 4.0);
+        let mut stroked = Appearance::basic(Paint::None, blue.clone(), 4.0);
+        stroked.set_contents_at(2);
+        let step = |back_group: bool, front_group: bool| {
+            let key = |id, ap: &Appearance, group: bool| {
+                let mut n = if group { Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(member())], clip: false }) } else { member() };
+                n.appearance = ap.clone().into();
+                n
+            };
+            Lerp::new(&key(1, &empty, back_group), &key(2, &stroked, front_group), (None, None)).at(0.25)
+        };
+        let group = step(true, true);
+        let (below, above) = group.appearance.split_contents();
+        assert_eq!((below.len(), above.len()), (1, 1));
+        assert_eq!(below[0].paint(), &blue);
+        for front_group in [false, true] {
+            let path = step(false, front_group);
+            assert!(matches!(path.kind, NodeKind::Path { .. }));
+            assert_eq!(path.appearance.items[1].paint(), &blue, "a path's rows keep their order (front group: {front_group})");
+        }
+    }
+
+    /// Text runs follow the same rule: a run filled red against a run in front stroked blue at
+    /// 2 pt keeps the red fill and draws the blue stroke at a weight growing from 0.
+    #[test]
+    fn text_runs_keep_a_fill_or_stroke_against_no_paint() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let text = |x: f64, style: crate::CharStyle| {
+            Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::new(x, 50.0), "Hi", style))))
+        };
+        let a = text(0.0, crate::CharStyle { fill: red.clone(), stroke: Paint::None, stroke_width: 1.0, ..Default::default() });
+        let dash = Some(Dash { pattern: vec![4.0, 2.0], ..Default::default() });
+        let b = text(
+            100.0,
+            crate::CharStyle {
+                fill: Paint::None,
+                stroke: blue.clone(),
+                stroke_width: 2.0,
+                stroke_dash: dash.clone(),
+                stroke_align: crate::StrokeAlign::Outside,
+                ..Default::default()
+            },
+        );
+        let style = |n: &Node| if let NodeKind::Text(t) = &n.kind { t.runs[0].style.clone() } else { panic!("a text step") };
+        let early = style(&Lerp::new(&a, &b, (None, None)).at(0.25));
+        assert_eq!((&early.fill, &early.stroke, early.stroke_width), (&red, &blue, 0.5));
+        assert_eq!((&early.stroke_dash, early.stroke_align), (&dash, crate::StrokeAlign::Outside), "the front run's stroke style");
+        let late = style(&Lerp::new(&a, &b, (None, None)).at(0.75));
+        assert_eq!((&late.fill, &late.stroke, late.stroke_width), (&red, &blue, 1.5));
+        let swapped = style(&Lerp::new(&b, &a, (None, None)).at(0.25));
+        assert_eq!((&swapped.fill, &swapped.stroke), (&red, &Paint::None));
+    }
+
+    /// On a separation plate that clears overprinting runs, a step takes the plate source of each
+    /// fill and stroke from the key that supplies it, and a hidden stroke has none.
+    #[test]
+    fn text_steps_take_each_plate_source_from_the_key_that_supplies_the_paint() {
+        let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+        let text = |x: f64, style: crate::CharStyle| {
+            Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::new(x, 50.0), "Hi", style))))
+        };
+        let empty = text(0.0, crate::CharStyle { fill: Paint::None, stroke: Paint::None, ..Default::default() });
+        let cleared = text(
+            100.0,
+            crate::CharStyle {
+                fill: Paint::None,
+                fill_plate_source: Some(Box::new(red.clone())),
+                stroke: Paint::None,
+                stroke_plate_source: Some(Box::new(blue.clone())),
+                ..Default::default()
+            },
+        );
+        let sources = |a: &Node, b: &Node, t: f64| {
+            let step = Lerp::new(a, b, (None, None)).at(t);
+            let NodeKind::Text(text) = &step.kind else { panic!("a text step") };
+            let style = &text.runs[0].style;
+            (style.fill_plate_source.as_deref().cloned(), style.stroke_plate_source.as_deref().cloned())
+        };
+        for t in [0.25, 0.75] {
+            assert_eq!(sources(&empty, &cleared, t), (Some(red.clone()), Some(blue.clone())), "the front key supplies both at {t}");
+            assert_eq!(sources(&cleared, &empty, t), (Some(red.clone()), None), "the back key's stroke is hidden at {t}");
+        }
+    }
+
+    /// A step that draws the front key's stroke against a back key with no stroke paint puts the
+    /// front key's end arrowhead on the end of that key's last contour, even before halfway and
+    /// when the back key has more contours.
+    #[test]
+    fn a_grown_stroke_keeps_its_end_arrowhead_on_its_keys_last_contour() {
+        let a = Node::path(
+            NodeId(1),
+            PathData::new(lines(0.0, 10.0, &[0.0, 20.0, 40.0])),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let b = Node::path(NodeId(2), PathData::new(lines(100.0, 110.0, &[0.0, 20.0])), arrowed(None, Some(Arrowhead::Triangle)));
+        let step = Lerp::new(&a, &b, (None, None)).at(0.25);
+        assert_eq!(step.appearance.stroke().and_then(|s| s.end_arrow.as_ref()), Some(&Arrowhead::Triangle));
+        let heads = arrowheads(&step);
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!((heads[0].1.y - 20.0).abs() < 1e-9, "the head is on the contour of b's last line: {heads:?}");
+        // An arrowhead stored on a back key's row that no step draws does not change that.
+        let mut unpainted = StrokeLayer::new(Paint::None, 1.0);
+        unpainted.end_arrow = Some(Arrowhead::Triangle);
+        let mut a = a;
+        a.appearance = Appearance {
+            items: vec![AppearanceItem::Stroke(unpainted), AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0))],
+            ..Default::default()
+        }
+        .into();
+        let mut b = b;
+        let mut front = (*b.appearance).clone();
+        front.items[0] = AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0));
+        b.appearance = front.into();
+        let heads = arrowheads(&Lerp::new(&a, &b, (None, None)).at(0.25));
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!((heads[0].1.y - 20.0).abs() < 1e-9, "the head is still on the contour of b's last line: {heads:?}");
+    }
+
+    /// A grown stroke without arrowheads leaves the back key's arrowhead on the back key's last
+    /// contour before halfway, even when the front key has more contours.
+    #[test]
+    fn a_grown_stroke_without_arrowheads_keeps_the_back_keys_arrowhead_on_its_contour() {
+        let key = |plain: Paint, end: Option<Arrowhead>| {
+            let mut ap = arrowed(None, end);
+            ap.items[0] = AppearanceItem::Stroke(StrokeLayer::new(plain, 1.0));
+            ap
+        };
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0])), key(Paint::None, Some(Arrowhead::Triangle)));
+        let b = Node::path(NodeId(2), PathData::new(lines(100.0, 110.0, &[0.0, 20.0, 40.0])), key(Paint::solid(Color::BLACK), None));
+        let step = Lerp::new(&a, &b, (None, None)).at(0.25);
+        assert_eq!(step.appearance.items.len(), 2);
+        assert!(!step.appearance.items[0].paint().is_none(), "the front key's plain stroke is drawn");
+        let heads = arrowheads(&step);
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!((heads[0].1.y - 20.0).abs() < 1e-9, "the head is on the contour of a's last line: {heads:?}");
+    }
+
+    /// Before halfway, a back key's start arrowhead stays on the first contour while a stroke
+    /// grown from the front key puts its end arrowhead on the front key's last contour.
+    #[test]
+    fn a_step_places_arrowheads_on_contours_from_both_keys() {
+        let start = arrowed(Some(Arrowhead::Diamond), None).stroke().unwrap().clone();
+        let end = arrowed(None, Some(Arrowhead::Triangle)).stroke().unwrap().clone();
+        let empty = StrokeLayer::new(Paint::None, 2.0);
+        let key = |id, x, ys: &[f64], first, second| {
+            let appearance = Appearance { items: vec![AppearanceItem::Stroke(first), AppearanceItem::Stroke(second)], ..Default::default() };
+            Node::path(NodeId(id), PathData::new(lines(x, x + 10.0, ys)), appearance)
+        };
+        let a = key(1, 0.0, &[0.0, 20.0, 40.0], start, empty);
+        let b = key(2, 100.0, &[0.0, 20.0], StrokeLayer::new(Paint::solid(Color::BLACK), 2.0), end);
+        let step = Lerp::new(&a, &b, (None, None)).at(0.25);
+        let path = step.stroke_path().unwrap();
+        let [AppearanceItem::Stroke(kept), AppearanceItem::Stroke(grown)] = step.appearance.items.as_slice() else {
+            panic!("two step strokes");
+        };
+        let start_heads = crate::arrow::stroke_pieces(&path, kept).heads;
+        let end_heads = crate::arrow::stroke_pieces(&path, grown).heads;
+        assert_eq!(start_heads.len(), 1);
+        assert_eq!(end_heads.len(), 1);
+        assert_eq!(start_heads[0].kind, Arrowhead::Diamond);
+        assert_eq!(end_heads[0].kind, Arrowhead::Triangle);
+        assert!(start_heads[0].tip.y.abs() < 1e-9);
+        assert!((end_heads[0].tip.y - 20.0).abs() < 1e-9);
+    }
+
+    /// A step's arrowheads stay on the same contours on a separation plate that clears a stroke's
+    /// paint as in the composite.
+    #[test]
+    fn arrowheads_keep_their_contours_on_a_plate_that_clears_a_stroke() {
+        let black = Paint::solid(Color::BLACK);
+        let end = arrowed(None, Some(Arrowhead::Triangle)).stroke().unwrap().clone();
+        let key = |id, x, ys: &[f64], first: StrokeLayer, second: StrokeLayer| {
+            let appearance = Appearance { items: vec![AppearanceItem::Stroke(first), AppearanceItem::Stroke(second)], ..Default::default() };
+            Node::path(NodeId(id), PathData::new(lines(x, x + 10.0, ys)), appearance)
+        };
+        // The back key's lower stroke has an end arrowhead; the front key grows another one.
+        let a = key(1, 0.0, &[0.0, 20.0, 40.0], end.clone(), StrokeLayer::new(Paint::None, 2.0));
+        let b = key(2, 100.0, &[0.0, 20.0], StrokeLayer::new(black.clone(), 2.0), end);
+        let grown_head = |a: &Node, b: &Node| {
+            let step = Lerp::new(a, b, (None, None)).at(0.25);
+            let path = step.stroke_path().unwrap();
+            let AppearanceItem::Stroke(grown) = &step.appearance.items[1] else { panic!("a step stroke") };
+            crate::arrow::stroke_pieces(&path, grown).heads[0].tip.y
+        };
+        let composite = grown_head(&a, &b);
+        // On the plate the lower strokes print no ink; their paint is kept as the plate source.
+        let clear = |n: &Node| {
+            let mut n = n.clone();
+            let mut ap = (*n.appearance).clone();
+            if let AppearanceItem::Stroke(s) = &mut ap.items[0] {
+                s.plate_source = Some(Box::new(std::mem::replace(&mut s.paint, Paint::None)));
+            }
+            n.appearance = ap.into();
+            n
+        };
+        assert_eq!(grown_head(&clear(&a), &clear(&b)), composite);
     }
 
     #[test]
@@ -4822,6 +5971,981 @@ mod tests {
             assert!(same(&g, &grown), "scale {k}: the circle's grown anchors moved: {g:?} against {grown:?}");
             assert!(same(&s, &step), "scale {k}: the middle step changed: {s:?} against {step:?}");
         }
+    }
+
+    /// The star and circle of [`a_uniform_resize_keeps_the_grown_anchors_and_the_start_match`],
+    /// the star turned `turn` radians round their center, as key objects moved by `xf`.
+    fn star_and_circle_keys(turn: f64, xf: Affine) -> Vec<Arc<Node>> {
+        let c = Point::new(1403.15, 866.14);
+        let star = PathData::single(SubPath::polyline(
+            &(0..10)
+                .map(|i| {
+                    let (r, a) = (if i % 2 == 0 { 313.2 } else { 119.6 }, turn - PI / 2.0 + i as f64 * PI / 5.0);
+                    Point::new(c.x + r * a.cos(), c.y + r * a.sin())
+                })
+                .collect::<Vec<_>>(),
+            true,
+        ));
+        let circle = shapes::ellipse(Rect::new(c.x - 163.0, c.y - 163.0, c.x + 163.0, c.y + 163.0));
+        [star, circle]
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| Arc::new(Node::path(NodeId(i as u64 + 1), p.transformed(xf), Appearance::default_art())))
+            .collect()
+    }
+
+    /// The path of the one step of a blend of `keys`.
+    fn middle_step(keys: &[Arc<Node>], spec: &BlendSpec) -> PathData {
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..spec.clone() };
+        let out = blend_expand(keys, &spec);
+        assert_eq!(out.len(), 3);
+        out[1].path_data().cloned().unwrap_or_else(|| panic!("the step is a path: {:?}", out[1].kind))
+    }
+
+    /// The star-to-circle blend, with the star turned 17 degrees, made at its drawn size keeps the
+    /// start match it was made with when it is stretched more one way than the other, though a
+    /// blend made at the stretched size would start one anchor on. Its step, stretched back, lies
+    /// on the made step: the new anchors on the stretched circle split its quarters by length, so
+    /// they sit a little apart from the made ones, but no anchor moves a whole place round.
+    #[test]
+    fn a_non_uniform_resize_keeps_the_start_match_the_blend_was_made_with() {
+        let turn = 17f64.to_radians();
+        let keys = star_and_circle_keys(turn, Affine::IDENTITY);
+        let spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
+        assert_eq!(spec.matches.len(), 1, "one pair of keys");
+        assert_eq!(spec.matches[0].keys, [NodeId(1), NodeId(2)]);
+        assert_eq!(spec.matches[0].contours.len(), 1, "one pair of closed contours");
+        assert_eq!(spec.matches[0].contours[0].anchors, [10, 4]);
+        assert_eq!(spec.matches[0].contours[0].parts.iter().sum::<u32>(), 10, "the circle's 4 segments split into 10 parts");
+        let made = middle_step(&keys, &spec);
+        let c = Point::new(1403.15, 866.14);
+        let mut rematched = 0;
+        for (sx, sy) in [(2.0, 1.0), (3.0, 1.0), (1.0, 2.5), (0.4, 1.7), (1.0, 0.3)] {
+            let xf = Affine::translate(c.to_vec2()) * Affine::scale_non_uniform(sx, sy) * Affine::translate(-c.to_vec2());
+            let resized = star_and_circle_keys(turn, xf);
+            rematched += usize::from(blend_matches(&resized, &BlendSpec::default()) != spec.matches);
+            assert_eq!(blend_matches(&resized, &spec), spec.matches, "({sx}, {sy}): the stored match is kept");
+            let back = middle_step(&resized, &spec).transformed(xf.inverse());
+            let (got, want) = (&back.subpaths[0].anchors, &made.subpaths[0].anchors);
+            assert_eq!(got.len(), want.len(), "({sx}, {sy})");
+            // Neighboring anchors of the made step are at least this far apart.
+            let gap = (0..want.len()).map(|j| (want[j].p - want[(j + 1) % want.len()].p).hypot()).fold(f64::INFINITY, f64::min);
+            for (g, w) in got.iter().zip(want) {
+                assert!((g.p - w.p).hypot() < gap / 2.0, "({sx}, {sy}): the step twisted: {:?} against {:?}", g.p, w.p);
+            }
+        }
+        assert!(rematched > 0, "a blend made at one of these sizes would start elsewhere");
+    }
+
+    fn triangle_blend_keys() -> Vec<Arc<Node>> {
+        [[(-4.0, 0.0), (4.0, -1.0), (0.0, 2.0)], [(0.0, -2.0), (2.0, 1.0), (-1.0, 1.0)]]
+            .into_iter()
+            .enumerate()
+            .map(|(i, points)| {
+                let path = PathData::single(SubPath::polyline(&points.map(|(x, y)| Point::new(x, y)), true));
+                Arc::new(Node::path(NodeId(i as u64 + 1), path, Appearance::default_art()))
+            })
+            .collect()
+    }
+
+    fn stretched_blend_with_stored_start() -> (Vec<Arc<Node>>, BlendSpec) {
+        // Stretching the triangles vertically makes a fresh match favor their bottom points.
+        let mut keys = triangle_blend_keys();
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        for key in &mut keys {
+            Arc::make_mut(key).transform(Affine::scale_non_uniform(1.0, 4.0), false);
+        }
+        let fresh = blend_matches(&keys, &plain);
+        assert_ne!(fresh[0].contours[0].start, spec.matches[0].contours[0].start);
+        assert_ne!(middle_step(&keys, &spec), middle_step(&keys, &plain));
+        (keys, spec)
+    }
+
+    #[test]
+    fn clearing_blend_key_ids_keeps_the_stored_start() {
+        let (mut keys, spec) = stretched_blend_with_stored_start();
+        let before = middle_step(&keys, &spec);
+        for key in &mut keys {
+            Arc::make_mut(key).id = NodeId(0);
+        }
+        assert_eq!(middle_step(&keys, &spec), before);
+        assert_eq!(blend_matches(&keys, &spec)[0].contours, spec.matches[0].contours);
+    }
+
+    #[test]
+    fn repeating_a_stretched_blend_keeps_the_stored_start() {
+        let (keys, spec) = stretched_blend_with_stored_start();
+        let before = middle_step(&keys, &spec);
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        let repeat = crate::pattern::RepeatSpec::grid(vec![Arc::new(blend)], 0.0, 0.0);
+        let copies = repeat.expand(None);
+        // The first grid copy sits at the source position.
+        let copy = &copies[0].children().expect("a group of repeated art")[0];
+        let NodeKind::Blend { children, spec } = &copy.kind else { panic!("expected a copied blend") };
+        assert_eq!(children.iter().map(|key| key.id).collect::<Vec<_>>(), [NodeId(0), NodeId(0)]);
+        assert_eq!(middle_step(children, spec), before);
+    }
+
+    #[test]
+    fn repeating_a_stretched_blend_of_groups_keeps_the_stored_start() {
+        let mut keys: Vec<_> = triangle_blend_keys().into_iter().map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path]))).collect();
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        for key in &mut keys {
+            Arc::make_mut(key).transform(Affine::scale_non_uniform(1.0, 4.0), false);
+        }
+        let member_step = |keys: &[Arc<Node>], spec: &BlendSpec| blend_expand(keys, spec)[1].children().unwrap()[0].path_data().unwrap().clone();
+        let before = member_step(&keys, &spec);
+        assert_ne!(before, member_step(&keys, &plain));
+
+        let blend = Node::new(NodeId(5), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        let repeat = crate::pattern::RepeatSpec::grid(vec![Arc::new(blend)], 0.0, 0.0);
+        let copies = repeat.expand(None);
+        // The first grid copy sits at the source position.
+        let copy = &copies[0].children().unwrap()[0];
+        let NodeKind::Blend { children, spec } = &copy.kind else { panic!("expected a copied blend") };
+        assert_eq!(member_step(children, spec), before);
+    }
+
+    fn assert_repeated_blend_steps(keys: Vec<Arc<Node>>, spec: BlendSpec) {
+        let blend = Node::new(NodeId(99), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        let repeat = crate::pattern::RepeatSpec::grid(vec![Arc::new(blend.clone())], 0.0, 0.0);
+        let copies = repeat.expand(None);
+        let transforms = repeat.transforms(None);
+        assert_eq!(copies.len(), transforms.len());
+        assert!(copies.len() > 1);
+        for (copy, transform) in copies.iter().zip(transforms) {
+            let mut placed = blend.clone();
+            crate::pattern::place_art(&mut placed, transform, false);
+            let NodeKind::Blend { children, spec } = &placed.kind else { panic!("expected a blend") };
+            let expected = blend_expand(children, spec);
+            let NodeKind::Blend { children, spec } = &copy.children().unwrap()[0].kind else { panic!("expected a copied blend") };
+            let actual = blend_expand(children, spec);
+            assert_eq!(actual.len(), expected.len());
+            for i in (1..expected.len()).step_by(2) {
+                assert_eq!(actual[i], expected[i]);
+            }
+        }
+    }
+
+    fn blend_with_out_of_order_matches(id_offset: u64) -> (Vec<Arc<Node>>, BlendSpec) {
+        let mut keys = triangle_blend_keys();
+        for key in &mut keys {
+            Arc::make_mut(key).id.0 += id_offset;
+        }
+        let mut third = (*keys[0]).clone();
+        third.id = NodeId(3 + id_offset);
+        third.transform(Affine::translate((30.0, 0.0)), false);
+        keys.push(Arc::new(third));
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let fresh = blend_matches(&keys, &plain);
+        let mut spec = BlendSpec { matches: fresh.clone(), ..plain.clone() };
+        let first = (fresh[0].contours[0].start + 1) % 3;
+        let second = (0..3).find(|&start| start != first && start != fresh[1].contours[0].start).unwrap();
+        spec.matches[0].contours[0].start = first;
+        spec.matches[1].contours[0].start = second;
+        let ordered = blend_expand(&keys, &spec);
+        let best = blend_expand(&keys, &plain);
+        assert_ne!(ordered[1], best[1]);
+        assert_ne!(ordered[3], best[3]);
+        spec.matches.reverse();
+        assert_eq!(blend_expand(&keys, &spec), ordered);
+        (keys, spec)
+    }
+
+    #[test]
+    fn repeating_a_blend_with_out_of_order_matches_keeps_each_pairs_start() {
+        let (keys, spec) = blend_with_out_of_order_matches(0);
+        assert_repeated_blend_steps(keys, spec);
+    }
+
+    #[test]
+    fn raising_a_blend_with_out_of_order_matches_keeps_each_pairs_start() {
+        let (keys, spec) = blend_with_out_of_order_matches(0);
+        let mut blend = Node::new(NodeId(4), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        blend.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0))));
+        let steps = |n: &Node| {
+            let NodeKind::Blend { children, spec } = &n.kind else { panic!("expected a blend") };
+            blend_expand(children, spec).iter().map(|step| step.path_data().cloned()).collect::<Vec<_>>()
+        };
+        let drawn = crate::intertwine::expand(&[Arc::new(blend)]);
+        let raised = &drawn[1].children().unwrap()[1];
+        assert_eq!(raised.id, NodeId(0));
+        assert_eq!(steps(raised), steps(&drawn[0]));
+    }
+
+    #[test]
+    fn blending_blends_with_out_of_order_matches_keeps_each_pairs_start() {
+        let (a, sa) = blend_with_out_of_order_matches(0);
+        let (b, sb) = blend_with_out_of_order_matches(4);
+        let starts = |matches: &[BlendPairMatches]| matches.iter().map(|pair| pair.contours[0].start).collect::<Vec<_>>();
+        // At the midpoint the fallback copies the second key. Its stored starts differ by pair.
+        let expected = starts(&blend_matches(&b, &sb));
+        assert_ne!(starts(&sb.matches), expected);
+        let first = Node::new(NodeId(4), NodeKind::Blend { children: a, spec: Box::new(sa) });
+        let mut second = Node::new(NodeId(8), NodeKind::Blend { children: b, spec: Box::new(sb) });
+        second.transform(Affine::translate((100.0, 0.0)), false);
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let steps = blend_expand(&[Arc::new(first), Arc::new(second)], &spec);
+        assert_eq!(steps.len(), 3);
+        let NodeKind::Blend { children, spec } = &steps[1].kind else { panic!("expected a copied blend") };
+        assert_eq!(children.iter().map(|key| key.id).collect::<Vec<_>>(), [NodeId(0); 3]);
+        assert_eq!(starts(&spec.matches), expected);
+    }
+
+    #[test]
+    fn repeating_a_blend_with_stale_group_member_order_rematches_the_pair() {
+        let paths = triangle_blend_keys();
+        let group = |side: usize| {
+            let children = (0..3)
+                .map(|i| {
+                    let mut path = (*paths[side]).clone();
+                    path.id = NodeId(10 * (side as u64 + 1) + i);
+                    path.transform(Affine::translate((i as f64 * 20.0, 0.0)), false);
+                    Arc::new(path)
+                })
+                .collect();
+            Arc::new(Node::group(paths[side].id, children))
+        };
+        let mut keys = vec![group(0), group(1)];
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        Arc::make_mut(&mut keys[1]).children_mut().unwrap().swap(0, 1);
+        let fresh = blend_matches(&keys, &plain);
+        assert_eq!(spec.matches[0].layout, fresh[0].layout);
+        for (old, best) in spec.matches[0].contours.iter_mut().zip(&fresh[0].contours) {
+            old.start = (best.start + 1) % 3;
+        }
+        assert_eq!(blend_expand(&keys, &spec), blend_expand(&keys, &plain));
+        assert_repeated_blend_steps(keys, spec);
+    }
+
+    #[test]
+    fn repeating_a_blend_with_a_swapped_incompatible_member_rematches_the_pair() {
+        let paths = triangle_blend_keys();
+        let mut extra = (*paths[0]).clone();
+        extra.id = NodeId(3);
+        extra.transform(Affine::translate((20.0, 0.0)), false);
+        let text = crate::TextObject::point(Point::new(5.0, 5.0), "Hi", crate::CharStyle::default());
+        let text = Arc::new(Node::new(NodeId(4), NodeKind::Text(Box::new(text))));
+        let mut keys = vec![
+            Arc::new(Node::group(NodeId(5), vec![paths[0].clone(), Arc::new(extra)])),
+            Arc::new(Node::group(NodeId(6), vec![paths[1].clone(), text])),
+        ];
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        for key in &mut keys {
+            Arc::make_mut(key).transform(Affine::scale_non_uniform(1.0, 4.0), false);
+        }
+        // The text/path pair is skipped, so swapping the text changes the matched path
+        // without reversing the order of any recorded members or changing the contour counts.
+        Arc::make_mut(&mut keys[1]).children_mut().unwrap().swap(0, 1);
+        let fresh = blend_matches(&keys, &plain);
+        assert_eq!(spec.matches[0].layout, fresh[0].layout);
+        assert_ne!(spec.matches[0].members, fresh[0].members);
+        assert_ne!(spec.matches[0].contours[0].start, fresh[0].contours[0].start);
+        assert_eq!(blend_expand(&keys, &spec), blend_expand(&keys, &plain));
+        assert_repeated_blend_steps(keys, spec);
+    }
+
+    #[test]
+    fn reid_keeps_a_blends_match_when_key_ids_repeat() {
+        let (mut keys, spec) = stretched_blend_with_stored_start();
+        let expected = middle_step(&keys, &spec);
+        for key in &mut keys {
+            Arc::make_mut(key).id = NodeId(7);
+        }
+        let blend = Node::new(NodeId(8), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        let mut doc = crate::Document::new(100.0, 100.0);
+        let copy = doc.reid(&blend);
+        let NodeKind::Blend { children, spec } = &copy.kind else { panic!("expected a copied blend") };
+        assert_ne!(children[0].id, children[1].id);
+        assert_eq!(middle_step(children, spec), expected);
+    }
+
+    #[test]
+    fn numbering_pattern_tiles_keeps_grouped_blend_matches() {
+        let mut keys: Vec<_> = triangle_blend_keys().into_iter().map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path]))).collect();
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        for key in &mut keys {
+            Arc::make_mut(key).transform(Affine::scale_non_uniform(1.0, 4.0), false);
+        }
+        let blend = Arc::new(Node::new(NodeId(5), NodeKind::Blend { children: keys, spec: Box::new(spec) }));
+        let pattern = crate::PatternDef::new("Blend tile", vec![blend]);
+        let mut doc = crate::Document::new(100.0, 100.0);
+        let tiles = pattern.instances_in(Affine::IDENTITY, pattern.tile);
+        let tile = tiles.first().expect("a tile");
+        let step = |node: &Node| {
+            let NodeKind::Blend { children, spec } = &node.kind else { panic!("expected a blend") };
+            blend_expand(children, spec)[1].children().unwrap()[0].path_data().unwrap().clone()
+        };
+        let expected = step(tile);
+        let mut fresh = tile.clone();
+        if let NodeKind::Blend { spec, .. } = &mut fresh.kind {
+            spec.matches.clear();
+        }
+        assert_ne!(step(&fresh), expected);
+        assert_eq!(step(&doc.reid(tile)), expected);
+
+        // Temporary stored-art copies use a separate ID allocator.
+        let mut copies = [Arc::new(tile.clone())];
+        let mut ids = crate::CopiedArtIds::new(&doc, std::iter::once(tile));
+        assert!(ids.number(&mut copies));
+        assert_eq!(step(&copies[0]), expected);
+    }
+
+    /// A symbol's blend whose group keys have IDs of their own and whose members have none, or
+    /// share one, keeps its match when the document gives the members IDs.
+    #[test]
+    fn numbering_members_that_share_an_id_keeps_the_match_of_keys_with_their_own_ids() {
+        for shared in [0, 1] {
+            let mut keys: Vec<_> = triangle_blend_keys().into_iter().map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path]))).collect();
+            let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+            for key in &mut keys {
+                Arc::make_mut(&mut Arc::make_mut(key).children_mut().unwrap()[0]).id = NodeId(shared);
+            }
+            let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+            assert_eq!(spec.matches[0].members, [[Some(NodeId(shared)); 2]]);
+            for key in &mut keys {
+                Arc::make_mut(key).transform(Affine::scale_non_uniform(1.0, 4.0), false);
+            }
+            let step = |keys: &[Arc<Node>], spec: &BlendSpec| blend_expand(keys, spec)[1].children().unwrap()[0].path_data().unwrap().clone();
+            let expected = step(&keys, &spec);
+            assert_ne!(step(&keys, &plain), expected);
+            let blend = Node::new(NodeId(5), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+            let mut doc = crate::Document::new(100.0, 100.0);
+            doc.symbols.push(crate::Symbol { name: "Blend".into(), art: Arc::new(blend), dynamic: false });
+            doc.fix_next_id();
+            let NodeKind::Blend { children, spec } = &doc.symbols[0].art.kind else { panic!("expected a blend") };
+            let members: Vec<_> = children.iter().map(|key| key.children().unwrap()[0].id).collect();
+            assert!(members[0] != members[1] && !members.contains(&NodeId(0)), "{members:?}");
+            assert_eq!(step(children, spec), expected, "members numbered {shared}");
+        }
+    }
+
+    #[test]
+    fn reid_keeps_group_matches_with_a_collapsed_counterpart() {
+        let mut keys: Vec<_> = triangle_blend_keys().into_iter().map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path]))).collect();
+        let extra = Node::path(NodeId(5), shapes::rectangle(Rect::new(5.0, 5.0, 8.0, 8.0)), Appearance::default_art());
+        Arc::make_mut(&mut keys[0]).children_mut().unwrap().push(Arc::new(extra));
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        for key in &mut keys {
+            Arc::make_mut(key).transform(Affine::scale_non_uniform(1.0, 4.0), false);
+            zero_ids(Arc::make_mut(key));
+        }
+        let step = |keys: &[Arc<Node>], spec: &BlendSpec| blend_expand(keys, spec)[1].children().unwrap()[0].path_data().unwrap().clone();
+        let expected = step(&keys, &spec);
+        assert_ne!(step(&keys, &plain), expected);
+        let blend = Node::new(NodeId(0), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        let mut doc = crate::Document::new(100.0, 100.0);
+        let copy = doc.reid(&blend);
+        let NodeKind::Blend { children, spec } = &copy.kind else { panic!("expected a copied blend") };
+        assert_eq!(step(children, spec), expected);
+    }
+
+    #[test]
+    fn reid_keeps_group_matches_with_skipped_and_collapsed_members() {
+        let mut keys: Vec<_> = triangle_blend_keys().into_iter().map(|path| Arc::new(Node::group(NodeId(path.id.0 + 2), vec![path]))).collect();
+        let style = crate::CharStyle { size: 12.0, ..Default::default() };
+        let text = crate::TextObject::point(Point::new(5.0, 5.0), "Hi", style);
+        let text = Node::new(NodeId(5), NodeKind::Text(Box::new(text)));
+        let extra = |id, rect| Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), Appearance::default_art()));
+        // Each key has two path members, but the text/path pair skips contour matching and
+        // the final path pairs with a collapsed copy of itself.
+        Arc::make_mut(&mut keys[0]).children_mut().unwrap().extend([Arc::new(text), extra(6, Rect::new(5.0, 5.0, 8.0, 8.0))]);
+        Arc::make_mut(&mut keys[1]).children_mut().unwrap().push(extra(7, Rect::new(10.0, 5.0, 13.0, 8.0)));
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        for key in &mut keys {
+            Arc::make_mut(key).transform(Affine::scale_non_uniform(1.0, 4.0), false);
+            zero_ids(Arc::make_mut(key));
+        }
+        let step = |keys: &[Arc<Node>], spec: &BlendSpec| blend_expand(keys, spec)[1].children().unwrap()[0].path_data().unwrap().clone();
+        let expected = step(&keys, &spec);
+        assert_ne!(step(&keys, &plain), expected);
+        let blend = Node::new(NodeId(0), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        let mut doc = crate::Document::new(100.0, 100.0);
+        let copy = doc.reid(&blend);
+        let NodeKind::Blend { children, spec } = &copy.kind else { panic!("expected a copied blend") };
+        assert_eq!(step(children, spec), expected);
+    }
+
+    #[test]
+    fn reflecting_a_stretched_blend_keeps_the_stored_start() {
+        let (keys, spec) = stretched_blend_with_stored_start();
+        let old = spec.matches.clone();
+        let reflection = Affine::scale_non_uniform(-1.0, 1.0);
+        let expected = middle_step(&keys, &spec).transformed(reflection);
+        let mut blend = Node::new(NodeId(3), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        blend.transform(reflection, false);
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("expected a blend") };
+
+        let actual = middle_step(children, spec);
+        let (got, want) = (&actual.subpaths[0].anchors, &expected.subpaths[0].anchors);
+        assert_eq!(got.len(), want.len());
+        for (got, want) in got.iter().zip(want) {
+            assert!((got.p - want.p).hypot() < 1e-9, "expected {:?}, got {:?}", want.p, got.p);
+        }
+
+        let mut expected_matches = old;
+        let winding = expected_matches[0].contours[0].winding.as_mut().unwrap();
+        for sign in winding {
+            *sign = -*sign;
+        }
+        assert_eq!(spec.matches, expected_matches);
+        assert_eq!(blend_matches(children, spec), expected_matches);
+    }
+
+    #[test]
+    fn reflecting_a_blend_with_invalid_winding_matches_it_again() {
+        let (keys, mut spec) = stretched_blend_with_stored_start();
+        spec.matches[0].contours[0].winding = Some([-128, 1]);
+        let mut blend = Node::new(NodeId(3), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        blend.transform(Affine::scale_non_uniform(-1.0, 1.0), false);
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("expected a blend") };
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let fresh = blend_matches(children, &plain);
+        assert_ne!(spec.matches[0].contours[0].start, fresh[0].contours[0].start);
+        assert_eq!(blend_matches(children, spec), fresh);
+        assert_eq!(middle_step(children, spec), middle_step(children, &plain));
+    }
+
+    /// A square (4 anchors) blended to a hexagon gains 2 anchors, on its first two sides when it
+    /// is made. Stretched to twice its width, its top and bottom sides are the longest, and a
+    /// blend made at that size would split those instead. The stretched blend splits the sides it
+    /// was made with, so its step is the made step stretched.
+    #[test]
+    fn a_non_uniform_resize_keeps_the_sides_that_gained_anchors() {
+        let hexagon: Vec<Point> = (0..6).map(|i| Point::new(80.0 * (i as f64 * PI / 3.0).cos(), 80.0 * (i as f64 * PI / 3.0).sin())).collect();
+        let key = |id: u64, path: PathData, xf: Affine| Arc::new(Node::path(NodeId(id), path.transformed(xf), Appearance::default_art()));
+        let keys_at = |xf: Affine| {
+            vec![key(1, PathData::single(SubPath::polyline(&hexagon, true)), xf), key(2, shapes::rectangle(Rect::new(-50.0, -50.0, 50.0, 50.0)), xf)]
+        };
+        let keys = keys_at(Affine::IDENTITY);
+        let spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
+        let made = middle_step(&keys, &spec);
+        let wide = Affine::scale_non_uniform(2.0, 1.0);
+        let stretched = keys_at(wide);
+        let fresh = blend_matches(&stretched, &BlendSpec::default());
+        assert_ne!(fresh[0].contours[0].parts, spec.matches[0].contours[0].parts, "a blend made stretched splits other sides");
+        assert_eq!(blend_matches(&stretched, &spec), spec.matches, "the stored match is kept");
+        let (got, want) = (middle_step(&stretched, &spec), made.transformed(wide));
+        assert_eq!(got.subpaths[0].anchors.len(), want.subpaths[0].anchors.len());
+        for (g, w) in got.subpaths[0].anchors.iter().zip(&want.subpaths[0].anchors) {
+            assert!((g.p - w.p).hypot() < 1e-6, "the step changed: {:?} against {:?}", g.p, w.p);
+        }
+    }
+
+    /// With a start picked on either key or both, the stretched blend still splits the sides it was
+    /// made with. The picked anchors stay paired, and another pick splits the sides again.
+    #[test]
+    fn a_non_uniform_resize_keeps_the_sides_that_gained_anchors_with_a_picked_start() {
+        let hexagon: Vec<Point> = (0..6).map(|i| Point::new(80.0 * (i as f64 * PI / 3.0).cos(), 80.0 * (i as f64 * PI / 3.0).sin())).collect();
+        let key = |id: u64, path: PathData, xf: Affine| Arc::new(Node::path(NodeId(id), path.transformed(xf), Appearance::default_art()));
+        let keys_at = |xf: Affine| {
+            vec![key(1, PathData::single(SubPath::polyline(&hexagon, true)), xf), key(2, shapes::rectangle(Rect::new(-50.0, -50.0, 50.0, 50.0)), xf)]
+        };
+        let keys = keys_at(Affine::IDENTITY);
+        let wide = Affine::scale_non_uniform(2.0, 1.0);
+        let stretched = keys_at(wide);
+        for starts in [vec![None, Some(0)], vec![Some(2), None], vec![Some(4), Some(2)]] {
+            let plain = BlendSpec { starts: starts.clone(), ..Default::default() };
+            let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+            let stored = &spec.matches[0].contours[0];
+            assert_eq!((stored.picked, stored.start), ([starts[0], starts[1]], 0));
+            let fresh = blend_matches(&stretched, &plain);
+            assert_ne!(fresh[0].contours[0].parts, stored.parts, "{starts:?}: a blend made stretched splits other sides");
+            assert_eq!(blend_matches(&stretched, &spec), spec.matches, "{starts:?}: the stored splits are kept");
+            let (got, want) = (middle_step(&stretched, &spec), middle_step(&keys, &spec).transformed(wide));
+            assert_eq!(got.subpaths[0].anchors.len(), want.subpaths[0].anchors.len());
+            for (g, w) in got.subpaths[0].anchors.iter().zip(&want.subpaths[0].anchors) {
+                assert!((g.p - w.p).hypot() < 1e-6, "{starts:?}: the step changed: {:?} against {:?}", g.p, w.p);
+            }
+            let other = BlendSpec { starts: vec![Some(3), Some(3)], ..plain };
+            let moved = BlendSpec { matches: spec.matches, ..other.clone() };
+            assert_eq!(blend_matches(&stretched, &moved), blend_matches(&stretched, &other), "{starts:?}: another pick splits again");
+        }
+    }
+
+    /// When stored parts do not fit the contour, the blend recomputes the splits and start.
+    #[test]
+    fn stored_parts_that_do_not_fit_are_not_used() {
+        let keys = star_and_circle_keys(0.0, Affine::IDENTITY);
+        let fresh = blend_matches(&keys, &BlendSpec::default());
+        for parts in [vec![3, 3, 2], vec![0, 4, 4, 2], vec![3, 3, 3, 3], vec![u32::MAX, 1, 1, 1]] {
+            let mut spec = BlendSpec { matches: fresh.clone(), ..Default::default() };
+            let stored = &mut spec.matches[0].contours[0];
+            stored.start = (stored.start + 1) % stored.anchors[0].max(stored.anchors[1]);
+            stored.parts = parts.clone();
+            assert_eq!(blend_matches(&keys, &spec), fresh, "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn equal_count_contours_ignore_stored_matches_with_parts() {
+        let keys = [Rect::new(0.0, 0.0, 10.0, 10.0), Rect::new(20.0, 0.0, 30.0, 10.0)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, rect)| Arc::new(Node::path(NodeId(i as u64 + 1), shapes::rectangle(rect), Appearance::default_art())))
+            .collect::<Vec<_>>();
+        let plain = BlendSpec::default();
+        let fresh = blend_matches(&keys, &plain);
+        let mut spec = BlendSpec { matches: fresh.clone(), ..Default::default() };
+        let stored = &mut spec.matches[0].contours[0];
+        stored.start = (stored.start + 1) % 4;
+        assert_ne!(middle_step(&keys, &spec), middle_step(&keys, &plain));
+        spec.matches[0].contours[0].parts = vec![1; 4];
+        assert_eq!(blend_matches(&keys, &spec), fresh);
+        assert_eq!(middle_step(&keys, &spec), middle_step(&keys, &plain));
+    }
+
+    /// Stored matches go with the two keys they were made for. With the first two of four keys
+    /// gone, the remaining pair, whose anchor counts are the first pair's, does not take the first
+    /// pair's matches. A copy of the blend names its own keys in its matches.
+    #[test]
+    fn stored_matches_follow_their_keys() {
+        let keys = star_and_circle_keys(0.0, Affine::IDENTITY);
+        let again = |k: &Arc<Node>, id| Arc::new(Node { id: NodeId(id), ..(**k).clone() });
+        let four = vec![again(&keys[0], 101), again(&keys[1], 102), again(&keys[0], 103), again(&keys[1], 104)];
+        let fresh = blend_matches(&four, &BlendSpec::default());
+        assert_eq!(fresh[0].contours[0].anchors, fresh[2].contours[0].anchors);
+        let mut odd = fresh.clone();
+        let first = &mut odd[0].contours[0];
+        first.start = (first.start + 3) % 10;
+        let spec = BlendSpec { matches: odd.clone(), ..Default::default() };
+        assert_eq!(blend_matches(&four, &spec), odd, "each pair keeps its own match");
+        let rest = blend_matches(&four[2..], &spec);
+        assert_eq!(rest, fresh[2..].to_vec(), "the remaining pair keeps its own match, not the first pair's");
+        let blend = Node::new(NodeId(9), NodeKind::Blend { children: four.clone(), spec: Box::new(spec) });
+        let copy = crate::Document::new(612.0, 792.0).reid(&blend);
+        let NodeKind::Blend { children, spec } = &copy.kind else { panic!("not a blend") };
+        assert!(children.iter().all(|c| four.iter().all(|k| k.id != c.id)), "the copy's keys have new ids");
+        let names: Vec<[NodeId; 2]> = spec.matches.iter().map(|p| p.keys).collect();
+        assert_eq!(names, children.windows(2).map(|w| [w[0].id, w[1].id]).collect::<Vec<_>>());
+        assert_eq!(blend_matches(children, spec)[0].contours, odd[0].contours, "the copy keeps the matches");
+    }
+
+    /// Two keys with two contours each: two stars in the first and two circles in the second.
+    fn two_contour_keys() -> Vec<Arc<Node>> {
+        let both = |a: &Arc<Node>, b: &Arc<Node>, id: u64| {
+            let mut path = a.path_data().cloned().unwrap_or_default();
+            path.subpaths.extend(b.path_data().map(|p| p.subpaths.clone()).unwrap_or_default());
+            Arc::new(Node::path(NodeId(id), path, Appearance::default_art()))
+        };
+        let near = star_and_circle_keys(0.0, Affine::IDENTITY);
+        let far = star_and_circle_keys(0.0, Affine::translate((900.0, 0.0)));
+        vec![both(&near[0], &far[0], 1), both(&near[1], &far[1], 2)]
+    }
+
+    /// A contour that shrinks to a point without losing anchors still occupies its place in the
+    /// layout. The next contour can keep its match.
+    #[test]
+    fn stored_matches_follow_their_contours() {
+        let keys = two_contour_keys();
+        let fresh = blend_matches(&keys, &BlendSpec::default());
+        assert_eq!(fresh[0].contours.iter().map(|m| (m.contour, m.anchors)).collect::<Vec<_>>(), [(0, [10, 4]), (1, [10, 4])]);
+        let mut odd = fresh.clone();
+        let second = &mut odd[0].contours[1];
+        second.start = (second.start + 3) % 10;
+        let spec = BlendSpec { matches: odd.clone(), ..Default::default() };
+        let mut edited = keys.clone();
+        let mut path = keys[1].path_data().cloned().unwrap_or_default();
+        let p = path.subpaths[0].anchors[0].p;
+        path.subpaths[0] = SubPath::new(vec![Anchor::corner(p); path.subpaths[0].anchors.len()], true);
+        edited[1] = Arc::new(Node::path(NodeId(2), path, Appearance::default_art()));
+        let kept = blend_matches(&edited, &spec);
+        assert_eq!(kept[0].contours.len(), 1, "only the second pair of contours is matched");
+        assert_eq!(kept[0].contours[0], odd[0].contours[1], "the second pair keeps its own match");
+    }
+
+    /// Deleting the first contour from one key invalidates the pair's matches even when the
+    /// contour that moves into its place has the same anchor count.
+    #[test]
+    fn deleting_a_contour_matches_the_whole_key_pair_again() {
+        let keys = two_contour_compound_keys();
+        let mut edited = keys.clone();
+        Arc::make_mut(&mut edited[1]).children_mut().unwrap().remove(0);
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let fresh = blend_matches(&edited, &plain);
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        let first = &mut spec.matches[0].contours[0];
+        assert_eq!(first.anchors, fresh[0].contours[0].anchors);
+        first.start = (fresh[0].contours[0].start + 1) % 10;
+        assert_eq!(fresh[0].layout, [[10, 4], [10, 0]], "the unmatched pair contributes to the layout");
+        assert_eq!(blend_matches(&edited, &spec), fresh);
+        assert_eq!(blend_expand(&edited, &spec), blend_expand(&edited, &plain));
+    }
+
+    /// [`two_contour_keys`] as compound paths of one member per contour.
+    fn two_contour_compound_keys() -> Vec<Arc<Node>> {
+        two_contour_keys()
+            .into_iter()
+            .map(|key| {
+                let children = key
+                    .path_data()
+                    .unwrap()
+                    .subpaths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, contour)| {
+                        let id = NodeId(key.id.0 * 10 + i as u64);
+                        Arc::new(Node::path(id, PathData::single(contour.clone()), Appearance::default_art()))
+                    })
+                    .collect();
+                Arc::new(Node::new(key.id, NodeKind::Compound { children, rule: FillRule::NonZero }))
+            })
+            .collect()
+    }
+
+    /// Swapping the two circles of a compound key keeps the layout (both have 4 anchors), but
+    /// each pair of contours now pairs a star with the other circle, so the pair of keys is
+    /// matched again.
+    #[test]
+    fn swapping_compound_members_matches_the_key_pair_again() {
+        let keys = two_contour_compound_keys();
+        let mut edited = keys.clone();
+        Arc::make_mut(&mut edited[1]).children_mut().unwrap().swap(0, 1);
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let fresh = blend_matches(&edited, &plain);
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        assert_eq!(spec.matches[0].layout, fresh[0].layout);
+        for (old, best) in spec.matches[0].contours.iter_mut().zip(&fresh[0].contours) {
+            old.start = (best.start + 1) % 10;
+        }
+        assert_eq!(blend_matches(&keys, &spec), spec.matches, "unswapped, the stored starts are kept");
+        assert_eq!(blend_matches(&edited, &spec), fresh);
+    }
+
+    /// Reversing a key contour preserves its layout but changes the traversal used to match
+    /// closed contours, so the blend recomputes both the splits and the start.
+    #[test]
+    fn a_winding_flip_matches_the_contour_again() {
+        let keys = star_and_circle_keys(0.0, Affine::IDENTITY);
+        let mut edited = keys.clone();
+        reverse_closed(&mut Arc::make_mut(&mut edited[1]).path_data_mut().unwrap().subpaths[0]);
+        let fresh = blend_matches(&edited, &BlendSpec::default());
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
+        assert_eq!(spec.matches[0].layout, fresh[0].layout);
+        let old = &mut spec.matches[0].contours[0];
+        let best = &fresh[0].contours[0];
+        assert_ne!(old.reversed, best.reversed);
+        old.start = (best.start + 1) % 10;
+        old.parts = if best.parts == [7, 1, 1, 1] { vec![1, 7, 1, 1] } else { vec![7, 1, 1, 1] };
+        assert_eq!(blend_matches(&edited, &spec), fresh);
+        assert_eq!(middle_step(&edited, &spec), middle_step(&edited, &BlendSpec::default()));
+    }
+
+    /// Editing an open contour can change the endpoint it folds from while leaving the layout
+    /// and winding normalization alone. Recompute its start and splits for the new fold.
+    #[test]
+    fn a_fold_direction_change_matches_the_contour_again() {
+        check_fold_direction_change(false);
+    }
+
+    #[test]
+    fn a_second_key_fold_direction_change_matches_the_contour_again() {
+        check_fold_direction_change(true);
+    }
+
+    fn check_fold_direction_change(open_second: bool) {
+        let open = |first, last| {
+            let points = [Point::new(first, 0.0), Point::new(40.0, 50.0), Point::new(last, 0.0)];
+            Arc::new(Node::path(NodeId(1), PathData::single(SubPath::polyline(&points, false)), Appearance::default_art()))
+        };
+        let points = [Point::new(0.0, 0.0), Point::new(50.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)];
+        let closed = Arc::new(Node::path(NodeId(2), PathData::single(SubPath::polyline(&points, true)), Appearance::default_art()));
+        let mut keys = [open(0.0, 100.0), closed.clone()];
+        let mut edited = [open(100.0, 0.0), closed];
+        if open_second {
+            keys.swap(0, 1);
+            edited.swap(0, 1);
+        }
+        let plain = BlendSpec::default();
+        let fresh = blend_matches(&edited, &plain);
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &plain), ..Default::default() };
+        assert_eq!(spec.matches[0].layout, fresh[0].layout);
+        let old = &mut spec.matches[0].contours[0];
+        let best = &fresh[0].contours[0];
+        assert_eq!((old.anchors, old.reversed), (best.anchors, best.reversed));
+        let fold: fn(bool) -> BlendFold = if open_second { BlendFold::Second } else { BlendFold::First };
+        assert_eq!((old.fold, best.fold), (Some(fold(false)), Some(fold(true))));
+        old.start = (best.start + 1) % best.anchors[0].max(best.anchors[1]);
+        old.parts = if best.parts == [2, 1, 1, 1] { vec![1, 2, 1, 1] } else { vec![2, 1, 1, 1] };
+        assert_eq!(blend_matches(&edited, &spec), fresh);
+        assert_eq!(middle_step(&edited, &spec), middle_step(&edited, &plain));
+    }
+
+    /// Swapping equal-count group members rematches the entire key pair, including a member
+    /// that stayed in place. A copy of the original blend keeps the matches for its own members.
+    #[test]
+    fn swapping_group_members_matches_the_whole_key_pair_again() {
+        let paths = star_and_circle_keys(0.0, Affine::IDENTITY);
+        let group = |side: usize| {
+            let children = (0..3)
+                .map(|i| {
+                    let mut path = (*paths[side]).clone();
+                    path.id = NodeId(10 * (side as u64 + 1) + i);
+                    path.transform(Affine::translate((i as f64 * 900.0, 0.0)), false);
+                    Arc::new(path)
+                })
+                .collect();
+            Arc::new(Node::group(paths[side].id, children))
+        };
+        let keys = vec![group(0), group(1)];
+        let mut edited = keys.clone();
+        Arc::make_mut(&mut edited[1]).children_mut().unwrap().swap(0, 1);
+        let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let fresh = blend_matches(&edited, &plain);
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+        assert_eq!(spec.matches[0].layout, fresh[0].layout);
+        for (old, best) in spec.matches[0].contours.iter_mut().zip(&fresh[0].contours) {
+            old.start = (best.start + 1) % old.anchors[0].max(old.anchors[1]);
+        }
+        assert_eq!(blend_matches(&keys, &spec), spec.matches);
+        assert_eq!(blend_matches(&edited, &spec), fresh);
+        assert_eq!(blend_expand(&edited, &spec), blend_expand(&edited, &plain));
+
+        let blend = Node::new(NodeId(9), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        let copy = crate::Document::new(612.0, 792.0).reid(&blend);
+        let NodeKind::Blend { children, spec } = &copy.kind else { panic!("not a blend") };
+        assert_eq!(blend_matches(children, spec), spec.matches);
+    }
+
+    /// Indexing supports direct lookups in both key orders and preserves the first stored entry
+    /// if a file contains duplicate pairs.
+    #[test]
+    fn stored_matches_are_indexed_by_ordered_keys() {
+        let keys = star_and_circle_keys(0.0, Affine::IDENTITY);
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
+        let mut duplicate = spec.matches[0].clone();
+        duplicate.contours[0].start = (duplicate.contours[0].start + 1) % 10;
+        spec.matches.push(duplicate);
+        let reversed_keys = [keys[1].clone(), keys[0].clone()];
+        spec.matches.extend(blend_matches(&reversed_keys, &BlendSpec::default()));
+        assert_eq!(stored_matches(&keys, &spec)(0), Some(&spec.matches[0]));
+        assert_eq!(stored_matches(&reversed_keys, &spec)(0), Some(&spec.matches[2]));
+    }
+
+    /// Out-of-order contours with the same counts and winding keep their own stored matches.
+    #[test]
+    fn stored_matches_are_indexed_by_contour() {
+        let matched = |contour, start| BlendMatch {
+            contour,
+            picked: [None; 2],
+            anchors: [4, 4],
+            start,
+            reversed: false,
+            winding: Some([1, 1]),
+            fold: None,
+            parts: vec![],
+        };
+        let contours = vec![matched(1, 3), matched(0, 2), matched(1, 1)];
+        let pair = BlendPairMatches { keys: [NodeId(1), NodeId(2)], layout: vec![[4, 4]; 2], members: vec![], contours };
+        let matcher = Matcher::with_stored(&pair.contours);
+        assert_eq!(matcher.next(0, [None; 2], [4, 4], [1, 1], false, None), Some(&pair.contours[1]));
+        assert_eq!(matcher.next(1, [None; 2], [4, 4], [1, 1], false, None), Some(&pair.contours[0]));
+    }
+
+    /// Turning the star a fifth of a turn keeps its anchor count, and the blend keeps the start it
+    /// was made with though another start now matches better.
+    #[test]
+    fn a_key_edit_that_keeps_the_anchor_counts_keeps_the_start_match() {
+        let keys = star_and_circle_keys(0.0, Affine::IDENTITY);
+        let spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
+        let mut edited = keys.clone();
+        edited[0] = star_and_circle_keys(PI / 5.0, Affine::IDENTITY)[0].clone();
+        let fresh = blend_matches(&edited, &BlendSpec::default());
+        assert_ne!(fresh, spec.matches, "the turned star matches best from another start");
+        assert_eq!(blend_matches(&edited, &spec), spec.matches);
+        let (kept, best) = (middle_step(&edited, &spec), middle_step(&edited, &BlendSpec::default()));
+        assert!(
+            kept.subpaths[0].anchors.iter().zip(&best.subpaths[0].anchors).any(|(k, b)| (k.p - b.p).hypot() > 1.0),
+            "the stored start draws its own step"
+        );
+    }
+
+    /// An anchor added to the circle changes its anchor count: the stored match no longer applies
+    /// and the start is matched again, as for a blend that stores none.
+    #[test]
+    fn an_added_anchor_matches_the_start_again() {
+        let keys = star_and_circle_keys(0.0, Affine::IDENTITY);
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
+        spec.matches[0].contours[0].start = 7;
+        let mut edited = keys.clone();
+        let mut circle = keys[1].path_data().unwrap().clone();
+        circle.subpaths[0].insert_anchor(0, 0.5);
+        edited[1] = Arc::new(Node::path(NodeId(2), circle, Appearance::default_art()));
+        let fresh = blend_matches(&edited, &BlendSpec::default());
+        assert_eq!(fresh[0].contours[0].anchors, [10, 5]);
+        assert_ne!(fresh[0].contours[0].start, 7, "the stale start is not the best one");
+        assert_eq!(blend_matches(&edited, &spec), fresh);
+        assert_eq!(middle_step(&edited, &spec), middle_step(&edited, &BlendSpec::default()));
+        // With the counts the match records, the same stale start is used.
+        assert_eq!(blend_matches(&keys, &spec)[0].contours[0].start, 7);
+    }
+
+    #[test]
+    fn reversing_both_closed_keys_matches_the_start_again() {
+        let mut keys = star_and_circle_keys(17f64.to_radians(), Affine::IDENTITY);
+        Arc::make_mut(&mut keys[0]).path_data_mut().unwrap().subpaths[0].anchors[0].p.x += 40.0;
+        let plain = BlendSpec::default();
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &plain), ..Default::default() };
+        let reversed: Vec<_> = keys
+            .iter()
+            .map(|key| {
+                let mut path = key.path_data().unwrap().clone();
+                path.subpaths[0].reverse();
+                Arc::new(Node::path(key.id, path, Appearance::default_art()))
+            })
+            .collect();
+        let fresh = blend_matches(&reversed, &plain);
+        let original = &mut spec.matches[0].contours[0];
+        let rematched = &fresh[0].contours[0];
+        assert_eq!(original.reversed, rematched.reversed, "relative winding is unchanged");
+        assert_ne!(original.anchors[0], original.anchors[1]);
+        // Give the old winding a valid start that differs from the fresh one after reversal.
+        original.start = (rematched.start + 1) % original.anchors[0].max(original.anchors[1]);
+        assert_eq!(middle_step(&reversed, &spec), middle_step(&reversed, &plain));
+        assert_eq!(blend_matches(&reversed, &spec), fresh);
+    }
+
+    /// A stored start past the grown contour's last anchor is not used.
+    #[test]
+    fn a_stored_start_out_of_range_is_matched_again() {
+        let keys = star_and_circle_keys(0.0, Affine::IDENTITY);
+        let fresh = blend_matches(&keys, &BlendSpec::default());
+        let mut spec = BlendSpec { matches: fresh.clone(), ..Default::default() };
+        spec.matches[0].contours[0].start = 10;
+        assert_eq!(blend_matches(&keys, &spec), fresh);
+    }
+
+    /// Matches are kept in a native file, read leniently, and left out when there are none.
+    #[test]
+    fn blend_matches_read_back_from_a_native_file() {
+        let pair = |keys, layout, contours| BlendPairMatches { keys, layout, members: vec![], contours };
+        let matched = BlendMatch {
+            contour: 1,
+            picked: [None, Some(2)],
+            anchors: [10, 4],
+            start: 7,
+            reversed: true,
+            winding: Some([1, -1]),
+            fold: None,
+            parts: vec![3, 2, 3, 2],
+        };
+        let spec = BlendSpec {
+            spacing: BlendSpacing::Steps(5),
+            matches: vec![pair([NodeId(1), NodeId(2)], vec![[2, 2]], vec![]), pair([NodeId(2), NodeId(3)], vec![[2, 2], [10, 4]], vec![matched])],
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(serde_json::from_value::<BlendSpec>(json.clone()).unwrap(), spec);
+        assert!(serde_json::to_value(BlendSpec::default()).unwrap().get("matches").is_none());
+        let mut legacy = json.clone();
+        legacy["matches"][1].as_object_mut().unwrap().remove("layout");
+        legacy["matches"][1]["contours"][0].as_object_mut().unwrap().remove("reversed");
+        let read = serde_json::from_value::<BlendSpec>(legacy).unwrap();
+        assert!(read.matches[1].layout.is_empty());
+        assert!(!read.matches[1].contours[0].reversed);
+        assert_eq!(read.matches[1].contours[0].winding, Some([1, -1]));
+        assert!(read.matches[1].members.is_empty());
+        assert!(read.matches[1].contours[0].fold.is_none());
+        let mut bad = json;
+        bad["matches"] = serde_json::json!([{ "keys": [1, 2], "contours": [{ "anchors": [1], "start": "x" }] }]);
+        let read = serde_json::from_value::<BlendSpec>(bad).unwrap();
+        assert!(read.matches.is_empty());
+        assert_eq!(read.spacing, BlendSpacing::Steps(5), "the rest of the blend still reads");
+    }
+
+    #[test]
+    fn a_native_blend_keeps_valid_pairs_alongside_malformed_matches() {
+        let mut keys = triangle_blend_keys();
+        let mut third = (*keys[0]).clone();
+        third.id = NodeId(3);
+        keys.push(Arc::new(third));
+        let spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
+        assert_eq!(spec.matches.len(), 2);
+        let mut json = serde_json::to_value(&spec).unwrap();
+        json["matches"][1]["contours"][0]["start"] = serde_json::json!("x");
+        let read = serde_json::from_value::<BlendSpec>(json).unwrap();
+        assert_eq!(read.matches, spec.matches[..1]);
+
+        let mut json = serde_json::to_value(&spec).unwrap();
+        json["matches"] = serde_json::json!({});
+        assert!(serde_json::from_value::<BlendSpec>(json).unwrap().matches.is_empty());
+    }
+
+    #[test]
+    fn ambiguous_keys_ignore_an_incomplete_match_list() {
+        let keys: Vec<_> = [0.0, 20.0, 40.0]
+            .into_iter()
+            .map(|x| Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art())))
+            .collect();
+        let plain = BlendSpec::default();
+        let fresh = blend_matches(&keys, &plain);
+        assert_eq!(fresh.len(), 2);
+        let mut spec = BlendSpec { matches: fresh.clone(), ..plain.clone() };
+        spec.matches[0].contours[0].start = (fresh[0].contours[0].start + 1) % 4;
+        spec.matches[1].contours[0].start = (fresh[1].contours[0].start + 2) % 4;
+        assert_eq!(blend_matches(&keys, &spec), spec.matches);
+
+        spec.matches.remove(1);
+        assert_eq!(blend_matches(&keys, &spec), fresh);
+    }
+
+    #[test]
+    fn remapping_ambiguous_keys_discards_an_incomplete_match_list() {
+        let keys: Vec<_> = [1, 2, 1, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let x = i as f64 * 20.0;
+                Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()))
+            })
+            .collect();
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &BlendSpec::default()), ..Default::default() };
+        assert_eq!(spec.matches.len(), 3);
+        spec.matches.truncate(1);
+        assert_eq!(spec.matches[0].keys, [NodeId(1), NodeId(2)]);
+        let mut blend = Node::new(NodeId(5), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        blend.remap_blend_child_ids(|node| {
+            for (i, key) in node.children_mut().unwrap().iter_mut().enumerate() {
+                Arc::make_mut(key).id = NodeId(10 + i as u64);
+            }
+        });
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("expected a blend") };
+        assert_eq!(children.iter().map(|key| key.id).collect::<Vec<_>>(), [NodeId(10), NodeId(11), NodeId(12), NodeId(13)]);
+        assert!(spec.matches.is_empty());
+    }
+
+    #[test]
+    fn a_native_blend_without_drawn_winding_keeps_its_stored_start() {
+        let keys = star_and_circle_keys(17f64.to_radians(), Affine::IDENTITY);
+        let plain = BlendSpec::default();
+        let mut spec = BlendSpec { matches: blend_matches(&keys, &plain), ..Default::default() };
+        let stored = &mut spec.matches[0].contours[0];
+        stored.start = (stored.start + 1) % stored.anchors[0].max(stored.anchors[1]);
+        let mut json = serde_json::to_value(&spec).unwrap();
+        json["matches"][0]["contours"][0].as_object_mut().unwrap().remove("winding");
+        let read = serde_json::from_value::<BlendSpec>(json).unwrap();
+        assert_ne!(middle_step(&keys, &spec), middle_step(&keys, &plain));
+        assert_eq!(middle_step(&keys, &read), middle_step(&keys, &spec));
+    }
+
+    /// Keys without closed contours to match store no matches.
+    #[test]
+    fn open_keys_store_no_matches() {
+        let line = |y| {
+            Arc::new(Node::path(
+                NodeId(1),
+                PathData::single(SubPath::polyline(&[Point::new(0.0, y), Point::new(100.0, y)], false)),
+                Appearance::default_art(),
+            ))
+        };
+        assert!(blend_matches(&[line(0.0), line(50.0)], &BlendSpec::default()).is_empty());
     }
 
     /// A square blended to the same square turned 45 degrees matches two starts equally well.
@@ -7761,8 +9885,8 @@ mod tests {
     }
 
     /// Smooth Color reads the colors of group members paired in order and of text runs, and
-    /// counts a solid paint against no paint by distance, since such a paint switches halfway
-    /// instead of mixing.
+    /// counts a solid paint against no paint by distance, since the steps keep that paint's color
+    /// instead of mixing it.
     #[test]
     fn smooth_color_reads_the_colors_inside_groups_and_text() {
         let (red, blue) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255));

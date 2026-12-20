@@ -156,6 +156,7 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
 const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFont",
     "document.exportFontSpecimen",
+    "document.exportFontFeatures",
     "document.exportFontCollection",
     "script.run",
     "command.batch",
@@ -183,6 +184,13 @@ pub fn waits_for_tool_edit(id: &str) -> bool {
     find_command(id).is_some_and(|spec| spec.journal || WAIT_FOR_TOOL_EDIT.contains(&id))
 }
 
+/// Is command `id` a query that replaces the clipboard, or the copied Repeater geometry? A script's
+/// or a plug-in run's end sets both, so these wait for it as edits do
+/// ([`crate::Session::execute`]).
+pub(crate) fn query_replaces_clipboard(id: &str) -> bool {
+    id.starts_with("clipboard.import") || id == "object.repeater.geometry.copy"
+}
+
 /// Does command `id` first install the plug-ins still loading on other threads
 /// ([`crate::Session::finish_plugin_loads`])? Plug-in commands do, a plug-in's own commands
 /// included, and so does every command that waits for a tool edit ([`waits_for_tool_edit`]);
@@ -196,7 +204,7 @@ pub fn waits_for_plugin_loads(id: &str) -> bool {
 /// ([`crate::Session::execute`]).
 pub(crate) const JOURNALED_READS: &[&str] = &["css.export"];
 
-const JOURNALED_FILE_QUERIES: &[&str] = &["document.exportFont", "document.exportFontSpecimen"];
+const JOURNALED_FILE_QUERIES: &[&str] = &["document.exportFont", "document.exportFontSpecimen", "document.exportFontFeatures"];
 
 /// Whether this query writes a file and journals the successful write. With no path, a font
 /// export reads the preview on show and returns the bytes.
