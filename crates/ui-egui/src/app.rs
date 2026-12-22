@@ -25,7 +25,7 @@ use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, CanvasPanel, Slot};
 use craft::ui::style::{ModalBackdrop, TrackFill};
 use craft::ui::tabs::{DocumentTabLook, TabCloseLook, TabTitleWidth};
-use craft::ui::text::{NumberLook, NumberPrecision};
+use craft::ui::text::{NumberLook, NumberPrecision, NumberWheelSteps};
 use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
 use vectorcraft_engine::cmd::toast::Level;
 
@@ -222,6 +222,7 @@ impl VectorcraftApp {
                 trace_target: None,
                 attributes_info: None,
                 repeater_info: None,
+                repeater_make: None,
                 svg_info: None,
                 css_shown: None,
                 svg_code: None,
@@ -313,6 +314,7 @@ impl VectorcraftApp {
             effect_dialogs: Default::default(),
             three_d_dialog: None,
             three_d: Default::default(),
+            export_as_scope: None,
             export_dialogs: Default::default(),
             cut_dialog: None,
             canceled_cut_worker: None,
@@ -485,6 +487,8 @@ impl VectorcraftApp {
         plugin_runs::poll(self);
         trace_runs::poll(self);
         crate::panels::concept_vector::poll(self);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
         retype_runs::poll(self);
         // The handlers' time counts toward the frame-time sample, as the delivery after the UI
@@ -1164,6 +1168,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // whole and lengths to a thousandth of a point (357.114 pt).
     root.values.set(NumberPrecision::Measured);
     root.values.set(NumberLook::Inline);
+    // Ordinary number fields land on their step grid when wheeled. Explicit precision and custom steppers keep their own rules.
+    root.values.set(NumberWheelSteps::Grid);
     // The canvas's rulers carry no text or page ruler markers, so their strips are the framework's slim ones.
     root.values.set(RulerStrip::Slim);
     // CMYK and Gray percents show and take up to two decimals ("74.61") in every row built on the framework's rule for
