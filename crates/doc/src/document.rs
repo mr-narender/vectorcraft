@@ -124,7 +124,11 @@ impl Document {
             open_fill_cache: _,
             open_fills_hidden: _,
             inline_cycles: _,
+            kept_inline_sizes: _,
             mounted_art: _,
+            clipping_replacements: _,
+            clipping_copies: _,
+            numbered_starts: _,
             link_given: _,
             prepared_placed: _,
             editable_read: _,
@@ -274,8 +278,7 @@ impl Document {
         }
         let Some(ab) = self.artboards.get(index).or_else(|| self.artboards.first()) else { return self.ruler_origin_or_zero() };
         let corner = Point::new(ab.rect.x0, ab.rect.y0);
-        let offset = self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO);
-        let origin = corner + offset;
+        let origin = self.stored_ruler_origin_for(index);
         if self.within_limit(origin) {
             origin
         } else if self.within_limit(corner) {
@@ -283,6 +286,14 @@ impl Document {
         } else {
             Point::ZERO
         }
+    }
+
+    /// The zero point the document stores for artboard `index`, also one out of the supported range, where
+    /// [`Self::ruler_origin_for`] gives another point.
+    pub fn stored_ruler_origin_for(&self, index: usize) -> Point {
+        let artboard = if self.rulers == RulerMode::Global { None } else { self.artboards.get(index).or_else(|| self.artboards.first()) };
+        let Some(ab) = artboard else { return self.ruler_origin };
+        Point::new(ab.rect.x0, ab.rect.y0) + self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO)
     }
 
     /// A new RGB document with one artboard of `size` and one layer ("Layer 1").
@@ -382,7 +393,11 @@ impl Document {
             open_fill_cache: Default::default(),
             open_fills_hidden: false,
             inline_cycles: Default::default(),
+            kept_inline_sizes: Default::default(),
             mounted_art: vec![],
+            clipping_replacements: vec![],
+            clipping_copies: vec![],
+            numbered_starts: vec![],
             link_given: Default::default(),
             prepared_placed: Default::default(),
             editable_read: None,
@@ -436,8 +451,10 @@ impl Document {
     }
 
     /// Ensure `next_id` is above every id in the tree (after deserializing foreign data), then give
-    /// the objects outside the layer tree (opacity-mask art, symbols, graph designs and patterns)
-    /// whose id is missing or already taken a new one, so each stored object has an id of its own.
+    /// the objects whose id is missing or already taken a new one, so each stored object has an id
+    /// of its own. The objects in the layer tree keep theirs before the art outside it
+    /// (opacity-mask art, symbols, graph designs and patterns), and the document's own objects before
+    /// the art of placed documents that a file saved for an older version holds as groups.
     pub fn fix_next_id(&mut self) {
         // Ids from [`MAX_NEXT_ID`] up (a damaged or hand-made file: #1718) are left out, as is a
         // counter up there: new ids start under them and never reach them, where counting on from
@@ -449,17 +466,27 @@ impl Document {
             }
         };
         let mut has_art_outside_layers = false;
+        let mut layer_ids = vec![];
         self.visit_stored(|n, place| {
             see(n.id.0);
-            has_art_outside_layers |= !place.in_layers();
+            if place.in_layers() {
+                layer_ids.push(n.id.0);
+            } else {
+                has_art_outside_layers = true;
+            }
         });
         self.slices.iter().for_each(|s| see(s.id.0));
+        self.saved_guides.iter().filter_map(|g| g.id).for_each(|id| see(id.0));
         self.assets.iter().for_each(|a| see(a.id));
         let counter = Some(self.next_id).filter(|n| *n <= MAX_NEXT_ID).unwrap_or(0);
         self.next_id = counter.max(max.saturating_add(1));
-        // The duplicate repair keeps ordinary layer IDs. With no other stored artwork
-        // there is nothing to repair, so avoid collecting and visiting every layer ID again.
-        if has_art_outside_layers {
+        // With no other stored artwork and a different ID on every layer object there is nothing to
+        // repair, so avoid visiting every object again.
+        let mut repeated = || {
+            layer_ids.sort_unstable();
+            layer_ids.first() == Some(&0) || layer_ids.windows(2).any(|ids| ids[0] == ids[1])
+        };
+        if has_art_outside_layers || repeated() {
             self.renumber_stored_duplicates();
         }
     }
@@ -901,7 +928,9 @@ impl Document {
 
     /// Remove the nodes `ids` names, as [`Document::remove_many`] does, and put the node that `make`
     /// builds from them (in the order of `ids`) in the parent of the last of them, at that node's
-    /// index less the number of listed nodes below it there. Returns the new node's id.
+    /// index less the number of listed nodes below it there. Returns the new node's id. A clipping
+    /// path wrapped alone is recorded in [`Self::clipping_replacements`] as replaced by a new node
+    /// that has a shape to clip by.
     ///
     /// It fails and leaves the document as it was when that takes the last source a Template
     /// Repeater around the listed nodes can place ([`crate::RepeatSpec::has_template_source`]).
@@ -919,6 +948,7 @@ impl Document {
         let below = |parent: &[usize], index: usize| places.get(parent).map_or(0, |kids| kids.partition_point(|(j, _)| *j < index));
         let to: Vec<usize> = up.iter().enumerate().map(|(l, &j)| j.saturating_sub(below(&up[..l], j))).collect();
         let at = i.saturating_sub(below(&up, i));
+        let mask = self.node_at(&up).and_then(Node::clipping_path).map(|n| n.id).filter(|mask| ids == [*mask]);
         let before = self.before_losing_sources(places.keys().map(Vec::as_slice));
         let node = if needs_path {
             // Build from the original nodes before mutating the tree so a refused replacement is atomic.
@@ -941,6 +971,9 @@ impl Document {
             make(self.take(places, ids.len())?)
         };
         let id = node.id;
+        if let Some(mask) = mask.filter(|_| takes_clipping_role(&node)) {
+            self.clipping_replacements.push((mask, id));
+        }
         let children = self.children_at(&to).ok_or_else(|| DocError::Invalid("the container of the listed objects is gone".into()))?;
         let at = at.min(children.len());
         children.insert(at, Arc::new(node));
@@ -1036,11 +1069,29 @@ impl Document {
     /// Put each list of nodes in `items` directly above its anchor (`replace`: in its place), in
     /// list order, in one pass over the children of each parent. Each anchor is listed once and none
     /// lies inside another. For an anchor that is not in the tree, is listed twice or lies inside
-    /// another listed anchor, it fails with `NoNode` and leaves the document as it was.
+    /// another listed anchor, it fails with `NoNode` and leaves the document as it was. A clipping
+    /// path replaced by one node that has a shape to clip by, in a clip that keeps other members, is
+    /// recorded in [`Self::clipping_replacements`].
     pub fn insert_beside(&mut self, items: Vec<(NodeId, Vec<Node>)>, replace: bool) -> Result<(), DocError> {
         let anchors: Vec<NodeId> = items.iter().map(|(id, _)| *id).collect();
         let places = self.places(&anchors, true, |k| !replace || items[k].1.iter().any(|n| n.path_data().is_some()))?;
         let mut lists: Vec<Vec<Node>> = items.into_iter().map(|(_, nodes)| nodes).collect();
+        let listed: std::collections::HashSet<NodeId> = anchors.iter().copied().collect();
+        let mut replaced = vec![];
+        for (up, kids) in places.iter().filter(|_| replace) {
+            let Some(clip) = self.node_at(up) else { continue };
+            let Some(mask) = clip.clipping_path_index() else { continue };
+            let removed = kids.iter().filter(|(_, k)| lists[*k].is_empty()).count();
+            // With all the art removed beside the path, what replaces it would clip nothing.
+            if let Some((_, k)) = kids.iter().find(|(i, _)| *i == mask)
+                && let [new] = lists[*k].as_slice()
+                && clip.children().is_some_and(|c| c.len() > removed + 1)
+                && !listed.contains(&new.id)
+                && takes_clipping_role(new)
+            {
+                replaced.push((anchors[*k], new.id));
+            }
+        }
         self.edit_children(places, |k, anchor, children| {
             if !replace {
                 children.push(anchor);
@@ -1048,6 +1099,7 @@ impl Document {
             let nodes = lists.get_mut(k).map(std::mem::take).unwrap_or_default();
             children.extend(nodes.into_iter().map(Arc::new));
         })?;
+        self.clipping_replacements.append(&mut replaced);
         self.index.clear();
         Ok(())
     }
@@ -1319,6 +1371,12 @@ impl Document {
             _ => LAYER_COLORS[0].1,
         }
     }
+}
+
+/// Whether `n`, put in the place of a clipping path, clips in its place: it has a shape to clip by
+/// and is not a layer.
+fn takes_clipping_role(n: &Node) -> bool {
+    !n.is_layer() && n.has_clip_shapes()
 }
 
 #[cfg(test)]

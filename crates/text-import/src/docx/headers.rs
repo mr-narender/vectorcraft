@@ -23,6 +23,7 @@
 
 use std::collections::HashSet;
 
+use super::alternate::contents;
 use super::pictures::Drawings;
 use super::{Archive, El, MAX_DEPTH, MAX_FILES, Reader, Room, attr, child, local, on};
 
@@ -94,11 +95,11 @@ pub(super) fn section_ends<'a>(n: &'a El, depth: usize, ends: &mut Vec<(Option<&
     if depth > MAX_DEPTH {
         return;
     }
-    for c in n.elements() {
+    for c in contents(n) {
         match local(c) {
             Some("p") => {
                 let Some(ppr) = child(c, "pPr") else { continue };
-                let deleted = child(ppr, "rPr").is_some_and(|rpr| ["del", "moveFrom"].into_iter().any(|name| child(rpr, name).is_some()));
+                let deleted = child(ppr, "rPr").is_some_and(|rpr| contents(rpr).any(|c| matches!(local(c), Some("del" | "moveFrom"))));
                 ends.extend(child(ppr, "sectPr").map(|section| (Some(section), deleted)));
             }
             Some("sdt") => {
@@ -124,7 +125,7 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
     sections.push((child(body, "sectPr"), false));
     // The settings are read when a section has a header or footer for even pages.
     let mut even_pages = false;
-    if sections.iter().filter_map(|(section, _)| *section).flat_map(El::elements).filter_map(slot).any(|slot| slot % PAGES == EVEN) {
+    if sections.iter().filter_map(|(section, _)| *section).flat_map(contents).filter_map(slot).any(|slot| slot % PAGES == EVEN) {
         match room.settings(zip, main, cmd) {
             Ok(settings) => even_pages = settings.even_and_odd,
             Err(why) => out.unread = Some(why),
@@ -141,7 +142,7 @@ pub(super) fn read(zip: &Archive, (main, doc): (&str, &El), drawings: &Drawings,
     let mut second: HashSet<&str> = HashSet::new();
     for (section, deleted) in sections {
         let mut own: [Option<&str>; SLOTS] = [None; SLOTS];
-        for n in section.into_iter().flat_map(El::elements) {
+        for n in section.into_iter().flat_map(contents) {
             let Some(own) = slot(n).and_then(|slot| own.get_mut(slot)) else { continue };
             let id = n.attr("r:id").unwrap_or_default();
             if *own.get_or_insert(id) != id {
@@ -231,7 +232,7 @@ fn holds_something(doc: &El) -> bool {
     doc.descendants().any(|n| match local(n) {
         Some("t") => !n.text().trim().is_empty(),
         Some("sym" | "drawing" | "pict" | "object") => true,
-        _ => false,
+        _ => n.name == "w16se:symEx",
     })
 }
 
@@ -295,7 +296,7 @@ impl<'a> Reader<'a> {
 mod tests {
     use vectorcraft_zip as zip;
 
-    use super::super::{MAX_PARAGRAPHS, MAX_PART, W, import, parse, pictures};
+    use super::super::{FileSource, MAX_PARAGRAPHS, MAX_PART, W, import, parse, pictures};
     use super::*;
     use crate::tests::READERS;
 
@@ -431,7 +432,7 @@ mod tests {
             let mut part = part_of("hdr", text);
             part.push_str(&" ".repeat(MAX_PART - main.len() - part.len()));
             let files = [(MAIN, &main), ("word/_rels/document.xml.rels", &rels), ("word/settings.xml", &settings), ("word/h.xml", &part)];
-            let (story, warnings) = import(&zip::store(&files).unwrap(), READERS, "test").unwrap();
+            let (story, warnings) = import(FileSource::Borrowed(&zip::store(&files).unwrap()), READERS, "test").unwrap();
             (story.paras.len(), warnings)
         };
         let past = |name: &str| format!("with the parts before it, `word/{name}.xml` unpacks to more than 16 MB");
@@ -452,7 +453,7 @@ mod tests {
             let rels = rels([("a".to_string(), "h.xml".to_string())]);
             let part = part_of("hdr", &["<w:p/>".repeat(paragraphs - 1), "<w:p><w:r><w:t>Header</w:t></w:r></w:p>".to_string()].concat());
             let files = [(MAIN, &main), ("word/_rels/document.xml.rels", &rels), ("word/h.xml", &part)];
-            import(&zip::store(&files).unwrap(), READERS, "test").map(|(story, _)| story.paras.len())
+            import(FileSource::Borrowed(&zip::store(&files).unwrap()), READERS, "test").map(|(story, _)| story.paras.len())
         };
         // The main text's second paragraph is blank: it is dropped, and counts too.
         assert_eq!(places(MAX_PARAGRAPHS - 2).unwrap(), MAX_PARAGRAPHS - 1);

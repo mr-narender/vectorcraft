@@ -11,6 +11,15 @@ fn write_field<S: serde::ser::SerializeStruct, T: Serialize + ?Sized>(st: &mut S
     if skip { st.skip_field(name) } else { st.serialize_field(name, v) }
 }
 
+impl Node {
+    /// The node that `v` holds. Outside this crate, use this instead of `serde_json::from_value`,
+    /// which compiles the reader of every object kind again in each crate that calls it.
+    #[inline(never)]
+    pub fn from_value(v: serde_json::Value) -> Result<Node, serde_json::Error> {
+        serde_json::from_value(v)
+    }
+}
+
 /// How a [`Node`] is written: the flat field list of the file format, in its order, borrowed from
 /// the node and its extras (nothing is copied). The node reads back through `NodeWire`.
 impl Serialize for Node {
@@ -37,7 +46,9 @@ impl Serialize for Node {
             e.auto_layer_name.is_none(),
             e.graph.is_none(),
             e.series_index.is_none(),
+            is_default(&e.graph_axes),
             is_default(&e.graph_design_art),
+            e.filled_line.is_none(),
             is_default(&e.type_outlines),
             is_default(&e.pixelated),
             e.shaper.is_none(),
@@ -48,6 +59,7 @@ impl Serialize for Node {
             is_default(&self.bbox_angle),
             e.perspective.is_none(),
             e.dimension.is_none(),
+            e.mockup.is_none(),
             e.connector.is_none(),
             e.port_frame.is_none(),
             e.port_segment_delta.is_none(),
@@ -102,7 +114,9 @@ impl Serialize for Node {
         field!("auto_layer_name", &e.auto_layer_name);
         field!("graph", &e.graph);
         field!("series_index", &e.series_index);
+        field!("graph_axes", &e.graph_axes);
         field!("graph_design_art", &e.graph_design_art);
+        field!("filled_line", &e.filled_line);
         field!("type_outlines", &e.type_outlines);
         field!("pixelated", &e.pixelated);
         field!("shaper", &e.shaper);
@@ -124,6 +138,7 @@ impl Serialize for Node {
         field!("bbox_angle", &self.bbox_angle);
         field!("perspective", &e.perspective);
         field!("dimension", &e.dimension);
+        field!("mockup", &e.mockup);
         field!("connector", &e.connector);
         field!("port_frame", &e.port_frame);
         field!("port_segment_delta", &e.port_segment_delta);
@@ -268,7 +283,11 @@ pub(super) struct NodeWire {
     #[serde(default)]
     series_index: Option<u32>,
     #[serde(default)]
+    graph_axes: bool,
+    #[serde(default)]
     graph_design_art: bool,
+    #[serde(default)]
+    filled_line: Option<bool>,
     #[serde(default)]
     type_outlines: bool,
     #[serde(default)]
@@ -288,6 +307,8 @@ pub(super) struct NodeWire {
     perspective: Option<Box<crate::PerspectiveAttachment>>,
     #[serde(default)]
     dimension: Option<Box<crate::dimension::Dimension>>,
+    #[serde(default, deserialize_with = "crate::mockup::from_file")]
+    mockup: Option<Box<crate::mockup::MockupSpec>>,
     #[serde(default)]
     connector: Option<crate::connector::Connector>,
     #[serde(default)]
@@ -576,13 +597,16 @@ impl From<NodeWire> for Node {
             auto_layer_name: w.auto_layer_name,
             graph: w.graph,
             series_index: w.series_index,
+            graph_axes: w.graph_axes,
             graph_design_art: w.graph_design_art,
+            filled_line: w.filled_line,
             type_outlines: w.type_outlines,
             type_rows_below: 0..0,
             inline_art: false,
             operand_instance: false,
             outlined_text_stroke: false,
             shape_source: None,
+            woven: vec![],
             hidden_text_strokes: false,
             converted_type: false,
             repeater_copies: false,
@@ -604,6 +628,7 @@ impl From<NodeWire> for Node {
             slice: w.slice,
             perspective: w.perspective,
             dimension: w.dimension,
+            mockup: w.mockup,
             connector: w.connector,
             port_frame: w.port_frame,
             port_segment_delta: w.port_segment_delta,
@@ -667,6 +692,7 @@ impl From<NodeWire> for Node {
             extras: Extras((extras != NO_EXTRAS).then(|| Box::new(extras))),
         };
         node.drop_marks_of_other_kinds();
+        crate::mockup::drop_unusable(&mut node);
         node
     }
 }
