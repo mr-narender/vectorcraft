@@ -1284,9 +1284,67 @@ fn a_new_glyph_shown_with_one_drawn_again_in_a_span_keeps_its_stroke() {
     }
 }
 
+/// The first stroke over a fill of its text object, after a change of blend mode in a span, is type that
+/// replaces the fill where it is see-through or blended (ISO 32000-1, 9.3.8), so the two are in a knockout
+/// group. In a text object of its own, and with text knockout off, it shows the fill. A warning tells it
+/// where the fill is type of two text objects, which can't go in the group.
+#[test]
+fn a_first_stroke_of_a_span_after_a_change_of_blend_mode_replaces_the_fill_of_its_text_object() {
+    let (a, b, both) = ("1 0 0 1 20 80 Tm (A) Tj", "1 0 0 1 60 80 Tm (B) Tj", "1 0 0 1 20 80 Tm (AB) Tj");
+    let next = "0 Tr ET BT /F1 48 Tf";
+    for (state, fills, before, grouped, told) in [
+        ("/CA 0.5 /BM /Multiply", both.to_string(), "", true, 0),
+        ("/BM /Multiply", both.to_string(), "", true, 0),
+        ("/CA 0.5 /BM /Multiply", both.to_string(), next, false, 0),
+        ("/CA 0.5 /BM /Multiply /TK false", both.to_string(), "", false, 0),
+        ("/CA 0.5 /BM /Multiply", format!("{a} {next} {b}"), "", false, 1),
+    ] {
+        let strokes = if told == 1 { format!("{a} {b}") } else { both.to_string() };
+        let content = in_span("AB", &format!("0 Tr {fills} {before} /G gs 1 Tr {strokes}"));
+        let report = report_with_states(&format!("/G << {state} >>"), &content);
+        let types: Vec<(String, (bool, bool))> = type_looks(&report.document).into_iter().map(|look| (look.0, look.2)).collect();
+        assert_eq!(types, [("AB".to_string(), (true, false)), ("AB".to_string(), (false, true))], "{state}: {content}");
+        let want = if grouped { vec![vec!["type", "type"]] } else { vec![] };
+        assert_eq!(knocked_out(&report.document), want, "{state}: {content}");
+        let warnings = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_LETTERS_SHOW_BELOW).count();
+        assert_eq!(warnings, told, "{state}: {content}: {:?}", report.warnings);
+    }
+
+    // A separate Normal line between the fill and stroke cannot take the stroke.
+    let content = in_span("AB", &format!("0 Tr /M gs {a} /N gs 1 0 0 1 120 80 Tm (B) Tj /G gs 1 Tr {a}"));
+    let report = report_with_states("/M << /BM /Multiply >> /N << /BM /Normal >> /G << /CA 0.5 >>", &content);
+    assert_eq!(knocked_out(&report.document), vec![vec!["type", "type", "type"]], "{content}");
+    assert!(!report.warnings.iter().any(|w| w == crate::import::SPAN_LETTERS_SHOW_BELOW), "{content}: {:?}", report.warnings);
+}
+
+/// A glyph of a span drawn again after a new one of the same operator is over the stroke of the new one, as
+/// the file fills and strokes them one at a time (ISO 32000-1, 9.3.6).
+#[test]
+fn a_glyph_drawn_again_in_a_span_is_over_the_stroke_of_a_new_one_before_it() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    // Each glyph is 12 points wide, and the adjustment goes back over two.
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 105 /LastChar 108
+        /Widths [250 250 250 250] >> >>";
+    let show = "0 0 0 RG 1 1 0 rg 1 w 2 Tr 1 0 0 1 20 80 Tm (i) Tj 0 0 1 RG 1 0 0 1 32 80 Tm [(l) 500 (i)] TJ";
+    let content = format!("BT /F1 48 Tf /Span << /ActualText (il) >> BDC {show} EMC 0 Tr ET");
+    let page = PdfPage { resources: resources.to_string(), ..PdfPage::new(300.0, 200.0, &content) };
+    let d = import_with_report(&pdf(&[page], None), &ImportOptions::default()).unwrap().document;
+    let (mut text, mut outlined_before_type, mut outlined) = (String::new(), 0, 0);
+    d.walk(|n| match &n.kind {
+        NodeKind::Text(t) => {
+            text += &t.plain_text();
+            outlined_before_type = outlined;
+        }
+        _ => outlined += usize::from(n.path_data().is_some()),
+    });
+    assert_eq!((text.as_str(), outlined_before_type), ("il", 0), "{content}");
+    let [yellow, blue] = [[1.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|[r, g, b]| Some(Color::rgb(r, g, b)));
+    assert_eq!(outlines(&d), [(BlendMode::Normal, "fill", yellow), (BlendMode::Normal, "stroke", blue)], "{content}");
+}
+
 /// An operator that fills and strokes a glyph of a span again and a new one, before or after it, where the
 /// replacement text can't be divided: the text of the first glyph draws the new one too, and its stroke in
-/// another color stays on the page as an outline.
+/// another color stays on the page as an outline, below the glyph drawn again after it.
 #[test]
 fn a_new_glyph_without_text_shown_with_one_drawn_again_in_a_span_keeps_its_stroke() {
     use vectorcraft_testkit::pdf::{PdfPage, pdf};
@@ -1296,7 +1354,9 @@ fn a_new_glyph_without_text_shown_with_one_drawn_again_in_a_span_keeps_its_strok
     let yellow = (BlendMode::Normal, "fill", Some(Color::rgb(1.0, 1.0, 0.0)));
     let blue = (BlendMode::Normal, "stroke", Some(Color::rgb(0.0, 0.0, 1.0)));
     // The new glyph is before the one drawn again, at 20, or after it, at 32.
-    for (first, both) in [("1 0 0 1 32 80 Tm (i) Tj", "(li) Tj"), ("1 0 0 1 20 80 Tm (i) Tj", "(il) Tj")] {
+    for (first, both, want) in
+        [("1 0 0 1 32 80 Tm (i) Tj", "(li) Tj", vec![blue, yellow, blue]), ("1 0 0 1 20 80 Tm (i) Tj", "(il) Tj", vec![yellow, blue])]
+    {
         let show = format!("0 0 0 RG 1 1 0 rg 1 w 2 Tr {first} 0 0 1 RG 1 0 0 1 20 80 Tm {both}");
         let content = format!("BT /F1 48 Tf /Span << /ActualText (one) >> BDC {show} EMC 0 Tr ET");
         let page = PdfPage { resources: resources.to_string(), ..PdfPage::new(300.0, 200.0, &content) };
@@ -1304,7 +1364,7 @@ fn a_new_glyph_without_text_shown_with_one_drawn_again_in_a_span_keeps_its_strok
         assert_eq!(type_looks(&d), [("one".to_string(), 1.0, (true, true), vec![])], "{both}");
         let mut paints = outlines(&d);
         paints.dedup();
-        assert_eq!(paints, [yellow, blue], "{both}");
+        assert_eq!(paints, want, "{both}");
         // The strokes are round both glyphs.
         let mut span: Option<craft_geom::Rect> = None;
         d.walk(|n| {
@@ -2020,6 +2080,56 @@ fn a_joined_stroke_on_slanted_type_draws_as_on_its_outlines() {
     let (typed, outlined) = (render_artboard(&typed), render_artboard(&outlined));
     assert!(outlined.ink() > 100, "the type is drawn");
     assert_similar(&typed, &outlined, 4.0, 0.005);
+}
+
+#[test]
+fn opaque_strokes_on_slanted_type_keep_the_file_pen() {
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    for mode in [1, 2] {
+        let content = format!("0 0 1 RG 1 0 0 rg 4 w BT /F1 40 Tf {mode} Tr 1 0 0.6 1 10 30 Tm (A) Tj ET");
+        let bytes = crate::tests::reader_compat::text_pdf_with("/ca 1 /CA 1", &content);
+        let read = |text_as| import_with_report(&bytes, &ImportOptions { text_as, ..Default::default() }).unwrap().document;
+        let (typed, outlined) = (read(TextAs::Text), read(TextAs::Outlines));
+        let looks = type_looks(&typed);
+        assert_eq!(looks.len(), 1, "rendering mode {mode}");
+        assert_eq!(looks[0].2, (mode == 2, false), "the stroke is no longer on the characters");
+        assert_eq!(looks[0].3, [("stroke", 1.0)]);
+        let (typed, outlined) = (render_artboard(&typed), render_artboard(&outlined));
+        assert!(outlined.ink() > 100, "the type is drawn");
+        assert_similar(&typed, &outlined, 4.0, 0.005);
+    }
+}
+
+#[test]
+fn a_shifted_glyph_keeps_the_same_round_stroke_on_slanted_type() {
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    let content = "0 0 1 RG 1 0 0 rg 3 w BT /F1 28 Tf 2 Tr 1 0 0.6 1 10 25 Tm [(A) -250] TJ 4 Ts (A) Tj ET";
+    // The outlines keep the file's widths and type takes the font's, so both have to be the same here.
+    let bytes = crate::tests::reader_compat::text_pdf_with_widths("/ca 1 /CA 1", [690, 654, 730], content);
+    let read = |text_as| import_with_report(&bytes, &ImportOptions { text_as, ..Default::default() }).unwrap().document;
+    let (typed, outlined) = (read(TextAs::Text), read(TextAs::Outlines));
+    let looks = type_looks(&typed);
+    assert_eq!(looks.len(), 1);
+    assert_eq!(looks[0].3, [("stroke", 1.0)]);
+    assert_similar(&render_artboard(&typed), &render_artboard(&outlined), 4.0, 0.005);
+}
+
+#[test]
+fn a_stroke_stays_with_the_fill_of_its_show_over_an_earlier_opaque_word() {
+    use vectorcraft_testkit::raster::{assert_similar, render_artboard};
+    let content = "1 0 0 rg 0 0 1 RG 4 w BT /F1 40 Tf 0 Tr 1 0 0 1 10 30 Tm (A) Tj /G gs 0 1 0 rg 2 Tr 1 0 0 1 10 30 Tm (A) Tj ET";
+    for knockout in [true, false] {
+        let bytes = crate::tests::reader_compat::text_pdf_with(&format!("/ca 0.5 /CA 1 /TK {knockout}"), content);
+        let read = |text_as| import_with_report(&bytes, &ImportOptions { text_as, ..Default::default() }).unwrap().document;
+        let (typed, outlined) = (read(TextAs::Text), read(TextAs::Outlines));
+        let looks = type_looks(&typed);
+        assert_eq!(looks.len(), 2);
+        assert_eq!(looks[0].2, (true, false));
+        assert_eq!(looks[1].3, [("fill", 128.0 / 255.0), ("stroke", 1.0)]);
+        let (typed, outlined) = (render_artboard(&typed), render_artboard(&outlined));
+        assert!(outlined.ink() > 100, "the type is drawn");
+        assert_similar(&typed, &outlined, 4.0, 0.005);
+    }
 }
 
 /// A stroke goes only over a glyph filled with the same text: "AB" filled, its "A" stroked, then

@@ -51,7 +51,7 @@ fn an_unknown_key_is_named_with_the_nearest_accepted_one() {
     assert_eq!(refusal("select.none", json!({"zzz": 1})), "unknown parameter `zzz`; the command takes no parameters");
     assert_eq!(
         refusal("shape.line", json!({"x1": 0, "y1": 0, "x2": 5, "y2": 5, "colour": "red"})),
-        "unknown parameter `colour`; the command takes: x1, y1, x2, y2, fill, select"
+        "unknown parameter `colour`; the command takes: x1, y1, x2, y2, fill, join, joinStart, joinEnd, select"
     );
     for (id, ok) in [
         ("file.new", json!({"width": 300, "title": "a", "artboardLayout": {"anything": 1}})),
@@ -111,6 +111,119 @@ fn a_command_does_not_run_with_params_that_are_not_an_object() {
     // Null params are none given: every category is reset.
     s.execute("command.batch", &json!({"commands": [{"command": "prefs.reset", "params": null}]})).unwrap();
     assert_eq!(s.execute("prefs.get", &json!({"key": "usePreviewBounds"})).unwrap(), json!(false));
+}
+
+/// Check the file and folder parameters declared by built-in commands. A key that names part of the document keeps
+/// its own type.
+#[test]
+fn every_command_refuses_a_file_of_the_wrong_type() {
+    let mut checked = 0;
+    let mut taken = vec![];
+    for spec in command_specs() {
+        for (key, _) in vectorcraft_engine::cmd::location_keys(spec) {
+            checked += 1;
+            for wrong in [json!(5), json!({"path": "a.svg"})] {
+                if check_params(spec.id, &json!({key: wrong})).is_ok() {
+                    taken.push(format!("{} {key}: {wrong}", spec.id));
+                }
+            }
+        }
+    }
+    assert!(checked > 0);
+    assert!(taken.is_empty(), "{taken:?}");
+    let list = json!(["a.svg"]);
+    for (id, params, says) in [
+        ("document.save", json!({"path": list}), "`path` must be a string"),
+        ("document.exportPdf", json!({"path": list}), "`path` must be a string"),
+        ("file.print", json!({"path": list}), "`path` must be a string"),
+        ("document.exportForWeb", json!({"path": list}), "`path` must be a string"),
+        ("document.open", json!({"path": 5, "dataBase64": "AAAA"}), "`path` must be a string"),
+        ("document.open", json!({"name": 5, "dataBase64": "AAAA"}), "`name` must be a string"),
+        ("document.psdInfo", json!({"dataBase64": list}), "`dataBase64` must be a string"),
+        ("swatch.library.load", json!({"data": list}), "`data` must be a string"),
+        ("dataset.import", json!({"path": "a.csv", "csv": 5}), "`csv` must be a string"),
+        ("clipboard.importSvg", json!({"svg": 5, "dataBase64": "AAAA"}), "`svg` must be a string"),
+        ("variable.loadLibrary", json!({"path": "a.xml", "xml": 5}), "`xml` must be a string"),
+        ("file.place.queue", json!({"paths": "a.svg", "files": []}), "`paths` must be a list"),
+    ] {
+        assert_eq!(refusal(id, params), says, "{id}");
+    }
+    for (id, params) in [
+        ("symbol.instance.selectPart", json!({"path": [0]})),
+        ("document.open", json!({"path": null, "name": "a.svg", "dataBase64": "AAAA"})),
+        ("file.place.queue", json!({"paths": list, "files": null})),
+        ("object.setProps", json!({"data": {"pivot": "1,2"}})),
+        ("plugin.run", json!({"id": "test.plugin", "path": [1, 2], "file": []})),
+    ] {
+        assert!(check_params(id, &params).is_ok(), "{id} {params}");
+    }
+}
+
+/// `document.open` reads a null `path` as left out.
+#[test]
+fn a_null_path_opens_inline_svg() {
+    let mut s = Session::new();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5"/></svg>"#;
+    let params = json!({"path": null, "name": "a.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    let opened = s.execute("document.open", &params).unwrap();
+    assert_eq!(opened["format"], "svg");
+    assert_eq!(s.documents().len(), 1);
+}
+
+/// A plug-in command takes a number as its `path` when its manifest says so.
+#[test]
+fn a_plugin_command_uses_its_manifest_type_for_path() {
+    let mut s = Session::new();
+    let id = "test.engine.params.path";
+    let manifest = json!({
+        "id": id, "name": "Path Parameter Test", "version": "1", "kind": "filter",
+        "commands": [{"id": "count", "label": "Count", "params": {"path": {"type": "number", "min": 0, "max": 10, "default": 0}}}],
+    });
+    let wasm = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest.to_string(), r#"{"objects":[]}"#)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    let command = find_command(&crate::cmd::plugin::command_id(id, "count")).unwrap();
+    assert!(check_params(command.id, &json!({"path": 5})).is_ok());
+    s.execute("plugin.remove", &json!({"id": id})).unwrap();
+}
+
+/// Save with a list as its path writes no file, returns no bytes and leaves the document modified, and a batch with such a
+/// step runs none of its steps.
+#[test]
+fn a_save_does_not_run_with_a_path_that_is_a_list() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let rectangle = json!({"x": 0, "y": 0, "width": 10, "height": 10});
+    s.execute("shape.rectangle", &rectangle).unwrap();
+    let before = s.active().unwrap().doc.clone();
+    let save = json!({"path": ["/x/a.svg"]});
+    let steps = json!([{"command": "shape.rectangle", "params": rectangle}, {"command": "document.save", "params": save}]);
+    for (id, params) in [("document.save", save), ("command.batch", json!({"commands": steps}))] {
+        // The check that runs before a batch's first step refuses it.
+        assert!(check_params(id, &params).is_err(), "{id}");
+        let error = s.execute(id, &params).unwrap_err().to_string();
+        assert!(error.contains("`path` must be a string"), "{id}: {error}");
+        let st = s.active().unwrap();
+        assert!(st.is_dirty(), "{id}");
+        assert_eq!(st.doc, before, "{id}: no step ran");
+    }
+}
+
+/// A saved Save step with a list as its path is an error and leaves the document's own file as it was.
+#[test]
+fn a_replayed_save_with_a_path_that_is_a_list_preserves_the_file() {
+    let dir = vectorcraft_testkit::TempDir::new("replay-save-path-type");
+    let path = dir.join("own.vectorcraft");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("document.save", &json!({"path": path})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+
+    let error = s.replay("document.save", &json!({"path": [dir.join("x.vectorcraft")]})).unwrap_err().to_string();
+    assert!(error.contains("`path` must be a string"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // A key the command doesn't read still passes.
+    s.replay("shape.rectangle", &json!({"x": 20, "y": 20, "width": 10, "height": 10, "path": []})).unwrap();
 }
 
 /// An export's options: a key no format reads is refused, at the top level and in the PDF objects,
@@ -256,7 +369,7 @@ fn export_for_screens_refuses_a_key_no_format_reads() {
         ),
         (json!({"formats": [{"format": "jpg", "sufix": "@2x"}]}), "unknown parameter `formats[0].sufix`; did you mean `formats[0].suffix`?".into()),
         (json!({"settings": {"pnj": {}}}), "unknown parameter `settings.pnj`; did you mean `settings.png`?".into()),
-        (json!({"settings": {"dxf": {}}}), "unknown parameter `settings.dxf`; `settings` takes: ".into()),
+        (json!({"settings": {"template": {}}}), "unknown parameter `settings.template`; `settings` takes: ".into()),
         (
             json!({"settings": {"png": {"bckground": "white"}}}),
             "unknown parameter `settings.png.bckground`; did you mean `settings.png.background`?".into(),
@@ -661,6 +774,35 @@ fn a_batch_checks_its_steps() {
         refusal("command.batch", json!({"steps": []})),
         "unknown parameter `steps`; the command takes: label, commands, requireSavePath, artboard, fileAccess, discard, preview"
     );
+}
+
+/// A texture file named by anything but text is refused before a batch's first step runs. The file itself is not read
+/// then: an earlier step may write it.
+#[test]
+fn a_batch_checks_the_texture_files_of_its_effects() {
+    let check = |command: &str, texture: Value| {
+        let mut params = json!({"params": {"textureImage": texture}});
+        params[if command == "effect.setParams" { "index" } else { "effect" }] =
+            if command == "effect.setParams" { json!(0) } else { json!("distort.glass") };
+        check_params("command.batch", &json!({"commands": [{"command": "select.all"}, {"command": command, "params": params}]}))
+    };
+    for command in ["effect.apply", "appearance.addEffect", "effect.setParams"] {
+        for (texture, says) in [
+            (json!({"path": 5}), "`path` must be a string"),
+            (json!({"name": 5, "dataBase64": "AAAA"}), "`name` must be a string"),
+            (json!({"name": "a.png", "dataBase64": []}), "`dataBase64` must be a string"),
+        ] {
+            match check(command, texture.clone()) {
+                Err(EngineError::BadParams { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), (command, says), "{texture}"),
+                other => panic!("{command} {texture}: {other:?}"),
+            }
+        }
+        for texture in [json!({"path": "not-written-yet.png"}), json!({"path": null, "dataBase64": "AAAA"})] {
+            assert!(check(command, texture.clone()).is_ok(), "{command} {texture}");
+        }
+    }
+    let number = check("effect.apply", json!(5)).unwrap_err().to_string();
+    assert!(number.contains("textureImage: give {path}"), "{number}");
 }
 
 /// #1592: the `params` of an effect are held to the effect's own keys and types, where the effect
@@ -1671,6 +1813,158 @@ fn distribution_spacing_refuses_live_null_and_replays_as_omitted() {
         params["spacing"] = json!(10);
         explicit.execute(command, &params).unwrap();
         assert!(explicit.doc().unwrap().doc != before);
+    }
+}
+
+/// An optional param of the wrong type is refused with an error that names its key, and is not read as
+/// its default. The document, the preferences and the undo history stay as they were.
+#[test]
+fn an_optional_param_of_the_wrong_type_is_refused_not_read_as_its_default() {
+    let (mut s, id) = square();
+    s.execute("view.saved.new", &json!({"name": "Front", "center": [0, 0], "zoom": 1})).unwrap();
+    let base = s.execute("document.inspect", &json!({})).unwrap();
+    let patch =
+        |key: &str, value: Value| json!({"uid": base["uid"], "revision": base["revision"], "identity": base["identity"], "remove": [id], key: value});
+    let mixed = json!(["A", 5]);
+    let cases: [(&str, Value, &str); _] = [
+        // Words that choose what a command does.
+        ("path.average", json!({"axis": 5}), "axis"),
+        ("path.average", json!({"axis": "sideways"}), "axis"),
+        ("path.mirrorCut", json!({"axis": 5}), "axis"),
+        ("path.mirrorCut", json!({"keep": 5}), "keep"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": 5, "x": 9, "y": 9}), "which"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": "outer", "x": 9, "y": 9}), "which"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": "out", "x": 9, "y": 9, "with": 5}), "with"),
+        ("path.setHandle", json!({"id": id, "anchor": 0, "which": "out", "x": 9, "y": 9, "with": [{"id": id, "anchor": 1, "which": 5}]}), "which"),
+        ("select.sharedPoints", json!({"x": 0, "y": 0, "mode": 5}), "mode"),
+        ("object.repeater.make", json!({"ids": [id], "createMode": 5}), "createMode"),
+        ("art.find", json!({"mode": 5}), "mode"),
+        ("art.find", json!({"scope": 5}), "scope"),
+        ("action.batch", json!({"commands": [{"command": "edit.copy"}], "source": 5}), "source"),
+        ("select.magicWand", json!({"id": id, "mode": 5}), "mode"),
+        ("layer.highlight", json!({"ids": [id], "mode": 5}), "mode"),
+        ("links.list", json!({"show": 5}), "show"),
+        ("links.list", json!({"sort": 5}), "sort"),
+        ("document.info", json!({"category": 5}), "category"),
+        ("document.info", json!({"format": 5}), "format"),
+        ("perspective.plane.move", json!({"plane": "left", "by": 5, "objects": 5}), "objects"),
+        ("perspective.attach", json!({"plane": 5}), "plane"),
+        ("perspective.move", json!({"from": [0, 0], "to": [5, 5], "plane": 5}), "plane"),
+        ("path.curvatureEdit", json!({"id": id, "op": "move", "anchor": 0, "x": 5, "y": 5, "from": 5}), "from"),
+        ("select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": 5}), "mode"),
+        ("view.drawMode", json!({"mode": 5}), "mode"),
+        ("object.mesh.create", json!({"appearance": 5}), "appearance"),
+        ("flattener.preview", json!({"highlight": 5}), "highlight"),
+        ("flattener.preview", json!({"preset": 5}), "preset"),
+        ("object.flattenTransparency", json!({"preset": 5}), "preset"),
+        ("object.flattenTransparency", json!({"options": 5}), "options"),
+        ("text.spelling.suggest", json!({"word": "teh", "lang": 5}), "lang"),
+        ("file.newPresets", json!({"category": 5}), "category"),
+        ("document.exportForScreens", json!({"exportPreset": 5}), "exportPreset"),
+        ("document.exportForWeb", json!({"preset": 5, "format": "png24", "width": 16}), "preset"),
+        ("prefs.get", json!({"key": 5}), "key"),
+        ("colorTheme.save", json!({"colors": ["#ff0000"], "rule": 5}), "rule"),
+        ("file.formatOptions", json!({"format": 5}), "format"),
+        ("file.new", json!({"orientation": 5}), "orientation"),
+        // Names and text.
+        ("file.new", json!({"title": 5}), "title"),
+        ("text.create", json!({"x": 0, "y": 0, "text": 5}), "text"),
+        ("text.create", json!({"x": 0, "y": 0, "text": "Hi", "font": 5}), "font"),
+        ("text.fontList", json!({"family": 5}), "family"),
+        ("importMatches.list", json!({"query": 5}), "query"),
+        ("library.create", json!({"name": 5}), "name"),
+        ("graphicStyle.new", json!({"name": 5}), "name"),
+        ("symbol.new", json!({"name": 5}), "name"),
+        ("symbol.place", json!({"name": 5}), "name"),
+        ("paraStyle.new", json!({"name": 5}), "name"),
+        ("brush.new", json!({"type": "calligraphic", "name": 5}), "name"),
+        ("brush.saveLibrary", json!({"name": 5}), "name"),
+        ("symbol.saveLibrary", json!({"name": 5}), "name"),
+        ("assets.add", json!({"ids": [id], "name": 5}), "name"),
+        ("dataset.new", json!({"name": 5}), "name"),
+        ("colorTheme.save", json!({"colors": ["#ff0000"], "name": 5}), "name"),
+        ("print.presets.save", json!({"name": 5}), "name"),
+        ("print.presets.save", json!({"preset": 5}), "preset"),
+        ("pdf.preset.save", json!({"name": 5}), "name"),
+        ("pdf.preset.save", json!({"description": 5}), "description"),
+        ("webExport.presets.save", json!({"name": "Test Web", "newName": 5}), "newName"),
+        ("flattener.presets.save", json!({"name": 5}), "name"),
+        ("perspective.presets.save", json!({"name": 5}), "name"),
+        ("command.batch", json!({"label": 5, "commands": []}), "label"),
+        ("command.batch", json!({"discard": true, "label": 5, "commands": [{"command": "edit.copy", "params": {}}]}), "label"),
+        (
+            "shape.drawTrail",
+            json!({"label": 5, "commands": [{"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}}]}),
+            "label",
+        ),
+        ("document.patch", patch("label", json!(5)), "label"),
+        ("document.patch", patch("editLocked", json!("yes")), "editLocked"),
+        ("prefs.set", json!({"key": 5, "value": 1}), "key"),
+        // Lists, objects and whole numbers.
+        ("graphicStyle.delete", json!({"names": mixed}), "names"),
+        ("graphicStyle.merge", json!({"names": "Default"}), "names"),
+        ("print.presets.export", json!({"names": mixed}), "names"),
+        ("pdf.preset.export", json!({"names": mixed}), "names"),
+        ("flattener.presets.export", json!({"names": mixed}), "names"),
+        ("brush.saveLibrary", json!({"names": mixed}), "names"),
+        ("view.saved.edit", json!({"edits": "Front"}), "edits"),
+        ("prefs.set", json!({"values": 5}), "values"),
+        ("node.move", json!({"id": id, "index": "0"}), "index"),
+    ];
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.doc.clone(), st.history.undo.len(), st.selection.clone(), serde_json::to_value(&s.prefs).unwrap(), s.clipboard.is_empty())
+    };
+    let before = state(&s);
+    let mut wrong = vec![];
+    for (command, params, key) in cases {
+        match s.execute(command, &params) {
+            Err(EngineError::BadParams { msg, .. }) if msg.contains(key) => {}
+            other => wrong.push(format!("{command} {params}: {other:?}")),
+        }
+        if state(&s) != before {
+            wrong.push(format!("{command} {params}: the refused call changed something"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn saved_selection_edits_refuse_a_non_list() {
+    let (mut s, _) = square();
+    s.execute("select.save", &json!({"name": "Front"})).unwrap();
+    let before = s.doc().unwrap().history.undo.len();
+    let error = s.execute("select.editSaved", &json!({"name": "Front", "newName": "Back", "edits": 5})).unwrap_err();
+    assert!(matches!(error, EngineError::BadParams { msg, .. } if msg.contains("`edits`")));
+    assert_eq!(s.execute("select.savedList", &json!({})).unwrap(), json!(["Front"]));
+    assert_eq!(s.doc().unwrap().history.undo.len(), before);
+}
+
+/// A saved step recorded with a null for one of these params plays as if the key was left out.
+#[test]
+fn a_saved_null_text_or_list_plays_as_an_omitted_one() {
+    for (command, params, key) in [
+        ("path.average", json!({"axis": null}), "axis"),
+        ("graphicStyle.new", json!({"name": null}), "name"),
+        ("node.move", json!({"index": null}), "index"),
+        ("select.magicWand", json!({"mode": null}), "mode"),
+    ] {
+        let (mut s, id) = square();
+        let (mut other, other_id) = square();
+        assert_eq!(id, other_id);
+        let mut params = params;
+        if matches!(command, "node.move" | "select.magicWand") {
+            params["id"] = json!(id);
+        }
+        if command == "node.move" {
+            // Without a `parent` the square would go to the top level, which holds only layers.
+            params["parent"] = json!(s.doc().unwrap().doc.parent_of(crate::NodeId(id)).unwrap().0);
+        }
+        let mut omitted = params.clone();
+        omitted.as_object_mut().unwrap().remove(key);
+        assert!(s.execute(command, &params).unwrap_err().to_string().contains(key), "{command}: a live null is refused");
+        assert_eq!(s.replay(command, &params).unwrap(), other.execute(command, &omitted).unwrap(), "{command}");
+        assert!(s.doc().unwrap().doc == other.doc().unwrap().doc, "{command}");
     }
 }
 

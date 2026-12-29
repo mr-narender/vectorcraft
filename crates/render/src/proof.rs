@@ -57,13 +57,12 @@ use crate::images::{self, ImageKey};
 use crate::node_checks::{HeldThreeD, ThreeDDefinitions, drawn_through_art, has_three_d, type_path_has_three_d};
 
 /// Whether overprinting shows: Overprint Preview, or Separations Preview (which implies it).
+/// Both prepare each placed file as they prepare the document ([`prepare`]).
 pub(crate) fn overprints(opts: &RenderOptions) -> bool {
     opts.overprint_preview || separates(opts)
 }
 
-/// Whether Separations Preview shows. It prepares each placed file as it prepares the document
-/// ([`prepare`]), so what a file overprints blends with the art below it
-/// ([`SymbolBoxes::with_darkened_files`](vectorcraft_doc::SymbolBoxes::with_darkened_files)).
+/// Whether Separations Preview shows.
 pub(crate) fn separates(opts: &RenderOptions) -> bool {
     opts.proof.as_ref().is_some_and(|p| p.separations.is_some())
 }
@@ -136,8 +135,9 @@ impl PlacedPlates {
 }
 
 fn placed_scan_is_current(reads: u64, complete: bool, sources: &PlacedSources) -> bool {
-    // A complete scan survives parsed-file eviction while its preview-only sources still have the same bytes available.
-    reads == reads_revision() || (complete && sources.unchanged())
+    // A complete scan survives parsed-file eviction while its preview-only sources still have the same bytes available,
+    // until a file placed in another cannot be read again.
+    sources.nested_unchanged() && (reads == reads_revision() || (complete && sources.unchanged()))
 }
 
 /// The plates of `doc` with those of the spot inks that only its placed `files` have, as printed

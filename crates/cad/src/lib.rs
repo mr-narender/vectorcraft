@@ -44,8 +44,8 @@ use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_baked_lobe_fallback
 pub use aci::{aci_rgb, nearest_aci};
 pub use dwg::is_dwg;
 pub use import::{
-    DxfInfo, ImportOptions, Imported, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefFile, Xrefs, import, import_from, import_or_fitted, import_with,
-    info, info_of, is_dxf,
+    DxfInfo, ImportOptions, Imported, MAX_XREF_BYTES, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefData, XrefFile, Xrefs, import, import_from,
+    import_or_fitted, import_with, info, info_of, is_dxf, xref_lookups,
 };
 
 /// How deep symbols, blocks and brush art may nest in one another (deeper art is left out).
@@ -502,9 +502,6 @@ fn export_drawings_with(
     // Where every stroke is a line, the two strokes a blend step can draw for one would be the same
     // line twice, which a machine would cut twice.
     let _single = vectorcraft_doc::blend::SingleStrokes::set(opts.preserve == Preserve::Editability && !opts.alter_paths);
-    // R12 writes a fill as the lines of its path, so filled and stroked type is drawn along the
-    // outside of its letters, without the lines where the contours of one letter overlap.
-    let _shapes = (!opts.version.handles()).then(vectorcraft_effects::TypeOnOnePath::enter);
     let baked = with_baked_lobe_fallbacks(|| bake(&drawn));
     let doc = baked.as_ref().unwrap_or(&drawn);
     drawings

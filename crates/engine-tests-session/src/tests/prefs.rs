@@ -180,6 +180,20 @@ fn settings_that_hide_snapping_controls_default_off_and_are_kept_apart() {
     }
 }
 
+/// The status bar's render times are off in new preferences and in preferences saved before the setting existed. Saved
+/// preferences keep the setting once it is on.
+#[test]
+fn status_bar_render_times_default_off_and_are_saved() {
+    let key = "showStatusBarTimings";
+    let legacy: Prefs = serde_json::from_value(json!({"taskBarPaintPopover": true})).unwrap();
+    assert_eq!(legacy.to_json()[key], json!(false));
+    let mut s = Session::new();
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+    set_pref(&mut s, key, json!(true));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(saved.show_status_bar_timings);
+}
+
 #[test]
 fn transparency_grid_appearance_preserves_document_setup_and_export() {
     let mut s = Session::new();
@@ -352,6 +366,21 @@ fn contrast_takes_standard_high_and_system() {
     }
     assert!(s.execute("prefs.set", &json!({"key": "uiContrast", "value": "auto"})).is_err());
     assert_eq!(s.prefs.ui_contrast, "standard");
+}
+
+/// Panel Dividers starts at Gray, also in preferences saved without it, and takes its three choices by id or label.
+#[test]
+fn panel_dividers_take_gray_tint_and_glow() {
+    let old: Prefs = serde_json::from_value(json!({"uiContrast": "high"})).unwrap();
+    assert_eq!(old.panel_dividers, "gray");
+    let mut s = Session::new();
+    assert_eq!(s.prefs.panel_dividers, "gray");
+    for (value, saved) in [("Accent Glow", "glow"), ("tint", "tint"), ("Gray", "gray"), ("glow", "glow")] {
+        s.execute("prefs.set", &json!({"key": "panelDividers", "value": value})).unwrap();
+        assert_eq!(s.prefs.panel_dividers, saved);
+    }
+    assert!(s.execute("prefs.set", &json!({"key": "panelDividers", "value": "red"})).is_err());
+    assert_eq!(s.prefs.panel_dividers, "glow");
 }
 
 #[test]
@@ -1175,6 +1204,7 @@ fn use_precise_cursors_swaps_the_tools_own_pointers_for_a_crosshair() {
     // Off: the pointer of each tool whose own pointer the preference replaces.
     let own = [
         ("pen", Cursor::Pen),
+        ("quickPen", Cursor::QuickPen),
         ("addAnchor", Cursor::PenAdd),
         ("deleteAnchor", Cursor::PenDelete),
         ("anchorPoint", Cursor::AnchorPoint),
@@ -1274,6 +1304,7 @@ fn precise_cursors_replace_every_pen_state() {
     use vectorcraft_tools::Cursor;
     for c in [
         Cursor::Pen,
+        Cursor::QuickPen,
         Cursor::PenDrawing,
         Cursor::PenAdd,
         Cursor::PenDelete,

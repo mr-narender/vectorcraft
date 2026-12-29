@@ -15,6 +15,7 @@ use crate::clipping::as_clipping_path;
 use crate::outline::{
     assemble, node_path, outlinable, replace_leaves, stand_in, stand_in_once, stroke_brush, styled_copy, try_outline_strokes, with_transparency,
 };
+use crate::own_paint::PaintScope;
 
 /// The definition and placement of a visible pattern fill whose pattern `d` defines.
 pub fn pattern_fill<'a, 'd>(d: &'d Document, i: &'a AppearanceItem) -> Option<(&'a FillLayer, &'d PatternDef, Affine)> {
@@ -54,10 +55,11 @@ pub(crate) fn may_read_own_paint(n: &Node) -> bool {
     n.effects_as_group().iter().any(|e| e.visible && reads(&e.id))
 }
 
-/// [`clear_own_paint`] for an object that does not draw its own paint. Clipboard expansion falls back
-/// to an image when the object is visible and an effect can read that paint ([`may_read_own_paint`]).
-pub fn discard_own_paint(n: &mut Node) -> Result<()> {
-    refuse_painted(n.visible && may_read_own_paint(n))?;
+/// [`clear_own_paint`] for `n`, a live object with `scope`, which does not draw its own paint. Clipboard
+/// expansion falls back to an image when the object shows and the faces of a 3D effect can follow that
+/// paint ([`PaintScope::reads_own_paint`]).
+pub fn discard_own_paint(n: &mut Node, scope: PaintScope) -> Result<()> {
+    refuse_painted(scope.shows(n) && scope.reads_own_paint(n))?;
     clear_own_paint(n);
     Ok(())
 }
@@ -308,7 +310,8 @@ pub fn fill_effects(l: &Node, f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
 /// stay as they are too ([`only_shapes`]). A pattern fill in tile art counts
 /// too, down to the [`PATTERN_LEVELS`] the canvas draws, and the tile art the expansion makes is
 /// expanded again for it. A pattern fill stays, and a live object stays live, when its art would
-/// take the expanded art past [`MAX_GENERATED`](vectorcraft_doc::live::MAX_GENERATED) objects.
+/// take the expanded art past [`MAX_GENERATED`](vectorcraft_doc::live::MAX_GENERATED) objects, and a
+/// pattern fill whose tiles make more copies than a page can hold ([`copies_in_tiles_fit`]) stays too.
 /// Returns how many objects changed.
 pub fn expand_transparent_image_patterns(
     d: &mut Document,
@@ -316,7 +319,7 @@ pub fn expand_transparent_image_patterns(
     see_through: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
 ) -> Result<usize> {
-    expand_transparent_image_patterns_within(d, root, see_through, colorize, vectorcraft_doc::live::MAX_GENERATED)
+    expand_transparent_image_patterns_within(d, root, see_through, colorize, vectorcraft_doc::live::max_generated())
 }
 
 /// [`expand_transparent_image_patterns`] with the expanded art held to `budget` objects.
@@ -361,7 +364,7 @@ pub(crate) fn expand_transparent_image_patterns_noting(
             let Some(art) = expand_patterns_where(d, l, which, budget - made.get()) else { return Ok(None) };
             // The copies of the shape's other items count too.
             let count = art.count_with_masks();
-            if count > budget - made.get() {
+            if count > budget - made.get() || !copies_in_tiles_fit(&art) {
                 return Ok(None);
             }
             made.set(made.get() + count);
@@ -374,6 +377,17 @@ pub(crate) fn expand_transparent_image_patterns_noting(
         changed += live + n;
     }
     Ok(changed)
+}
+
+/// Can a page hold the tiles in `art`, which a pattern fill was expanded to, with the copies that
+/// the effects in them make? The limit is that of the writers on the tiles of a page
+/// ([`TileWork`](vectorcraft_render::effects::TileWork)). Past it, flattening the tiles would hold every
+/// copy, and the writer of a fill that stays says what it draws in place of the tiles. Tiles without such
+/// effects have no limit here.
+fn copies_in_tiles_fit(art: &Node) -> bool {
+    use vectorcraft_render::effects::{TileWork, copied_size, holds_copying_effects};
+
+    !holds_copying_effects(art) || copied_size(art) <= TileWork::default().left()
 }
 
 /// How many levels of patterns the canvas draws: a pattern fill in the art of a pattern, and so

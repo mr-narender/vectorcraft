@@ -7,6 +7,7 @@
 //! tiling, the whole printed area (the artboard grown by its bleed and marks) from its top-left
 //! corner, of which each page shows one tile.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use kurbo::{Affine, Rect, Vec2};
 use serde::Serialize;
 use vectorcraft_doc::marks::{PrinterMarks, outset};
 use vectorcraft_doc::range::parse_range;
-use vectorcraft_doc::{Appearance, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, StrokeLayer, SymbolBoxes};
 
 use super::{Emulsion, Orientation, PrintArtboards, PrintScaling, PrintSettings};
 use crate::PdfError;
@@ -94,6 +95,8 @@ struct Measure<'a> {
     /// The brush art measured, by the object's address: each object is measured once for all the
     /// artboards.
     measured: RefCell<HashMap<*const Node, Option<Option<Rect>>>>,
+    /// The document holds a placed file.
+    has_placed: bool,
 }
 
 impl<'a> Measure<'a> {
@@ -105,6 +108,7 @@ impl<'a> Measure<'a> {
             brushes: Default::default(),
             left: Cell::new(MAX_BRUSH_ART),
             measured: Default::default(),
+            has_placed: doc.has_placed(),
         }
     }
 
@@ -121,6 +125,27 @@ impl<'a> Measure<'a> {
         self.left.set(self.left.get().saturating_sub(most - left));
         self.measured.borrow_mut().insert(n, art);
         art
+    }
+
+    /// The box of the brush art of `n` when `n` shows a placed file, itself, in an object in it or through a
+    /// symbol. The room that [`printed`] gives has none for the brushes of such a file. `None` without brush art
+    /// and where it can't be measured.
+    fn placed_brush_art(&self, n: &Node) -> Option<Rect> {
+        if !self.has_placed {
+            return None;
+        }
+        let mut shows = false;
+        n.walk(&mut |n| shows |= matches!(n.kind, NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. }));
+        shows.then(|| self.brush_art(n)).flatten().flatten()
+    }
+
+    /// The glyphs of unprojected text can draw past the box of its frame or path.
+    fn glyphs(&self, n: &Node) -> Option<Rect> {
+        let NodeKind::Text(t) = &n.kind else { return None };
+        if n.projection().is_some() {
+            return None;
+        }
+        vectorcraft_effects::glyphs_box(&self.symbols, t, n.appearance.outset())
     }
 }
 
@@ -157,11 +182,23 @@ fn overlaps(b: Rect, r: Rect) -> bool {
 /// Is a visible effect on `n` or on an object in it, or on one of their fills and strokes?
 fn has_effects(n: &Node) -> bool {
     let mut any = false;
-    n.walk(&mut |n| {
-        let items = n.appearance.items.iter().flat_map(|item| item.effects());
-        any |= n.appearance.effects.iter().chain(items).any(|e| e.visible);
-    });
+    n.walk(&mut |n| any |= has_own_effects(n));
     any
+}
+
+/// Is a visible effect on `n` itself, on its type path, or on one of their fills and strokes?
+fn has_own_effects(n: &Node) -> bool {
+    has_own_effects_but(n, &|_| false)
+}
+
+/// [`has_own_effects`], without those that `skipped` is true of.
+fn has_own_effects_but(n: &Node, skipped: &dyn Fn(&Effect) -> bool) -> bool {
+    let counts = |ap: &Appearance| ap.effects.iter().chain(ap.items.iter().flat_map(|item| item.effects())).any(|e| e.visible && !skipped(e));
+    let frame = match &n.kind {
+        NodeKind::Text(t) => t.type_path_appearance(),
+        _ => None,
+    };
+    counts(&n.appearance) || frame.is_some_and(counts)
 }
 
 /// Is there art that prints in `r`, the art brushes draw included?
@@ -176,7 +213,13 @@ pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
 fn covers(measure: &Measure, n: &Node, r: Rect) -> bool {
     let hit = |b: Rect| overlaps(b, r);
     let mut any = false;
-    printed(n, measure, &mut |n, b, room| any = any || hit(b) || (hit(room) && measure.brush_art(n).is_none_or(|art| art.is_some_and(hit))));
+    printed(n, measure, &mut |n, b, room| {
+        any = any
+            || hit(b)
+            || (hit(room) && measure.brush_art(n).is_none_or(|art| art.is_some_and(hit)))
+            || measure.placed_brush_art(n).is_some_and(hit)
+            || measure.glyphs(n).is_some_and(hit);
+    });
     any
 }
 
@@ -200,20 +243,48 @@ impl<'a> Blanks<'a> {
         !doc.layers.iter().any(|l| self.draws(l, r))
     }
 
-    /// Does `n` draw in `r`? The members of layers and groups are looked at one by one, inside
-    /// their clipping path. A symbol instance or live object draws wherever its box is.
+    /// Does `n` draw in `r`, where its opacity mask can show it?
     fn draws(&mut self, n: &Node, r: Rect) -> bool {
         if !n.visible || n.opacity <= 0.0 || n.is_template() {
             return false;
         }
+        let Some(mask) = self.mask_box(n) else { return self.draws_unmasked(n, r) };
+        let shown = mask.intersect(r);
+        shown.area() > 0.0 && self.draws_unmasked(n, shown)
+    }
+
+    /// The box that the opacity mask of `n` hides everything outside of: that of a filled path or
+    /// compound path in an enabled mask with Clip on and Invert Mask off. `None` without such a mask,
+    /// and where strokes, effects or a projection can put the mask's art or `n` in another place. The mask
+    /// also hides the Crop Marks around `n`.
+    fn mask_box(&self, n: &Node) -> Option<Rect> {
+        let mask = n.extras().mask.as_deref().filter(|m| m.clip && !m.invert && !m.disabled)?;
+        let art = &mask.art;
+        let plain = matches!(art.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+            && art.appearance.painted_strokes().next().is_none()
+            && !has_own_effects(art);
+        if !plain || has_own_effects_but(n, &|e| e.id == vectorcraft_effects::CROP_MARKS) || n.projection().is_some() {
+            return None;
+        }
+        art.visual_bounds_with(&self.measure.symbols)
+    }
+
+    /// [`Self::draws`] without the opacity mask of `n` itself. The members of layers and groups are
+    /// looked at one by one, inside their clipping path. A symbol instance or live object draws
+    /// wherever its box is, also when only Crop Marks inside it draw. So do the copies that a Transform
+    /// effect makes of an object with its marks.
+    fn draws_unmasked(&mut self, n: &Node, r: Rect) -> bool {
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else {
-            return self.reaches(n, r) && self.art_draws(n);
+            return self.draws_in_its_box(n, r);
         };
         // Effects can move the members or spread clipped art past them, so art with those draws
         // anywhere in the box of the layer or group.
         let lists = || n.appearance.items.iter().map(|item| item.effects()).chain([&n.appearance.effects]);
         if lists().any(|fx| vectorcraft_effects::has_geometry(fx)) || (n.clips() && has_effects(n)) {
-            return self.reaches(n, r) && self.art_draws(n);
+            return self.draws_in_its_box(n, r);
+        }
+        if self.marks_reach(n, r) {
+            return true;
         }
         // Its raster effects paint past the members, so members that far from `r` count.
         let spreads = lists().flatten().any(|e| e.visible);
@@ -268,6 +339,39 @@ impl<'a> Blanks<'a> {
         members().any(|c| self.draws(c, r)) || (self.effects_draw(n) && members().any(|c| covers(&self.measure, c, r)))
     }
 
+    /// Does `n` draw, its box reaching into `r`? The Crop Marks around it, and those around the type path
+    /// of type that no geometry effect changes, count only where their lines are.
+    fn draws_in_its_box(&mut self, n: &Node, r: Rect) -> bool {
+        use vectorcraft_effects::{has_geometry, has_outer_crop_marks, without_outer_crop_marks};
+        let mut unmarked = Cow::Borrowed(n);
+        if has_outer_crop_marks(n) {
+            if self.marks_reach(n, r) {
+                return true;
+            }
+            unmarked = Cow::Owned(without_outer_crop_marks(n));
+        }
+        let frame = n.type_path_shape().filter(|frame| !has_geometry(&n.appearance.effects) && has_outer_crop_marks(frame));
+        if let Some(frame) = frame {
+            if self.marks_reach(&frame, r) {
+                return true;
+            }
+            if let NodeKind::Text(t) = &mut unmarked.to_mut().kind
+                && let Some(paint) = t.type_path_paint.as_deref_mut()
+            {
+                paint.effects.clone_from(&without_outer_crop_marks(&frame).appearance.effects);
+            }
+        }
+        self.reaches(n, r) && self.art_draws(&unmarked)
+    }
+
+    /// Does a line of the Crop Marks around `n` reach into `r`? The marks print also where nothing else
+    /// of `n` draws.
+    fn marks_reach(&self, n: &Node, r: Rect) -> bool {
+        let art = vectorcraft_effects::crop_marks_art(Some(self.doc), n);
+        let marks = art.as_ref().and_then(|art| art.children()?.last());
+        marks.and_then(|marks| marks.children()).into_iter().flatten().any(|line| line.visual_bounds().is_some_and(|b| overlaps(b, r)))
+    }
+
     /// Does the box of `n`, or what its effects paint past it, reach into `r`?
     fn reaches(&self, n: &Node, r: Rect) -> bool {
         use vectorcraft_effects::preview;
@@ -309,9 +413,12 @@ fn art_bounds(doc: &Document) -> Option<Rect> {
     let mut all: Option<Rect> = None;
     for l in &doc.layers {
         printed(l, &measure, &mut |n, b, room| {
-            let b = match (room != b).then(|| measure.brush_art(n)) {
+            let brush = (room != b).then(|| measure.brush_art(n));
+            let b = measure.glyphs(n).map_or(b, |ink| b.union(ink));
+            let b = measure.placed_brush_art(n).map_or(b, |art| b.union(art));
+            let b = match brush {
                 Some(Some(Some(art))) => b.union(art),
-                Some(None) => room,
+                Some(None) => b.union(room),
                 _ => b,
             };
             all = Some(all.map_or(b, |a| a.union(b)));

@@ -13,6 +13,7 @@ use super::{
     Affine, AppearanceItem, BezPath, BlendMode, ClipPath, HashMap, HashSet, Look, MaskSpec, Node, Paint, Placement, Rect, StrokeProps, TextLine,
     Upright,
 };
+use crate::import_fonts::{FileProgram, NewGlyphs};
 use crate::import_text::{SpanGlyphId, TextContent, draws_spaces, same_opacity};
 use crate::unpainted::has_open_subpath;
 use std::collections::VecDeque;
@@ -266,6 +267,16 @@ impl ActualText {
         // A stroke may take an earlier part again ([`Builder::take_filled_part`]).
         if part.start >= self.last.start {
             self.last = part;
+        }
+    }
+
+    /// The part of the replacement placed last, which ends at `end` (in bytes), went to a glyph whose type
+    /// is not in a font kept with the document. That type draws all of it, whatever characters its glyphs
+    /// stand for, so the glyphs in a kept font after them draw what follows it ([`Self::draws`]).
+    fn drawn_by_type(&mut self, end: usize) {
+        let cursor = &mut self.cursor;
+        if cursor.drawn < end {
+            (cursor.drawn, cursor.drawn_chars) = (end, cursor.part.end);
         }
     }
 
@@ -1045,13 +1056,71 @@ struct Shown<P> {
     place: P,
 }
 
+/// Which stretch of a fill pass each of its glyphs `fills` is in, where a stretch can come in with its
+/// strokes before the next one starts: the new glyphs up to one over others at the same place, or those
+/// over others up to a new glyph. New glyphs of which the first takes no part of the replacement stay in
+/// the stretch before them: the text of an earlier line draws that one.
+fn stroked_stretches<P>(fills: &[Shown<P>]) -> Vec<usize> {
+    let runs: Vec<&[Shown<P>]> = fills.chunk_by(|a, b| a.over == b.over).collect();
+    let starts_text = |run: Option<&&[Shown<P>]>| run.and_then(|run| run.first()).is_none_or(|g| g.part);
+    let mut stretches = Vec::with_capacity(fills.len());
+    let mut stretch = 0;
+    for (i, run) in runs.iter().enumerate() {
+        let over = run.first().is_some_and(|g| g.over);
+        if i > 0 && starts_text(runs.get(if over { i + 1 } else { i })) {
+            stretch += 1;
+        }
+        stretches.resize(stretches.len() + run.len(), stretch);
+    }
+    stretches
+}
+
+/// The glyphs `drawn` where each text-showing operator that fills and strokes has the strokes of a
+/// [stretch](stroked_stretches) of its glyphs right after their fills. The file fills and strokes them one
+/// at a time (ISO 32000-1, 9.3.6), so a later letter covers the stroke of an earlier one, and the reader
+/// gives all the fills first. A stroke over none of the operator's fills goes last among those of the
+/// stretch it is drawn in.
+fn strokes_by_stretch<T, P: Eq + Hash>(drawn: Vec<T>, tell: impl Fn(&T) -> Shown<P>) -> Vec<T> {
+    let shown: Vec<Shown<P>> = drawn.iter().map(tell).collect();
+    // Where each glyph goes: its operator, its stretch there, after the fills, and after the other strokes.
+    let mut places: Vec<(usize, usize, bool, bool)> = Vec::with_capacity(drawn.len());
+    let mut passes = shown.chunk_by(|a, b| a.pass == b.pass).peekable();
+    let mut operator = 0;
+    while let Some(fills) = passes.next() {
+        operator += 1;
+        let filled = fills.first().and_then(|g| g.pass).filter(|(_, strokes)| !strokes);
+        let strokes = filled.and_then(|(shows, _)| passes.next_if(|pass| pass.first().is_some_and(|g| g.pass == Some((shows, true)))));
+        let Some(strokes) = strokes else {
+            places.resize(places.len() + fills.len(), (operator, 0, false, false));
+            continue;
+        };
+        let mut filled_in: HashMap<(bool, &P), VecDeque<usize>> = HashMap::new();
+        for (g, stretch) in fills.iter().zip(stroked_stretches(fills)) {
+            places.push((operator, stretch, false, false));
+            filled_in.entry((g.over, &g.place)).or_default().push_back(stretch);
+        }
+        let mut open = 0;
+        for g in strokes {
+            let own = filled_in.get_mut(&(g.over, &g.place)).and_then(VecDeque::pop_front);
+            open = own.unwrap_or(open);
+            places.push((operator, open, true, own.is_none()));
+        }
+    }
+    let mut ordered: Vec<_> = places.into_iter().zip(drawn).collect();
+    ordered.sort_by_key(|(place, _)| *place);
+    ordered.into_iter().map(|(_, g)| g).collect()
+}
+
 /// The glyphs `drawn` with the new ones of each text-showing operator that have text right before their
-/// strokes. In its fill pass those over others at the same place go before the first new glyph that takes
+/// strokes, in the order the file has them where the lines allow it ([`strokes_by_stretch`]).
+///
+/// Within a stretch, the fills over others at the same place go before the first new glyph that takes
 /// a part of the replacement: a new glyph without one stays on the line before it, whose text draws it.
-/// In its stroke pass the strokes of the new glyphs filled after all those over others go first, then those
+/// The strokes of the new glyphs filled after all those over others go first, then those
 /// of the other new glyphs, and then those over others. The glyphs of a pass have one paint, opacity and
 /// line, so they look the same in either order.
 fn new_with_strokes<T, P: Eq + Hash>(drawn: Vec<T>, tell: impl Fn(&T) -> Shown<P>) -> Vec<T> {
+    let drawn = strokes_by_stretch(drawn, &tell);
     let mut placed = Vec::with_capacity(drawn.len());
     // The glyphs of the open pass that go after the others: strokes of new glyphs on lines that ended, and
     // after them the glyphs that go last.
@@ -1509,7 +1578,7 @@ impl Builder<'_> {
         let mut inked_space = false;
         let mut unfit = false;
         let mut fonts = HashMap::new();
-        let mut glyphs = HashMap::new();
+        let mut new = NewGlyphs::default();
         for g in waiting {
             if g.paint().is_none() {
                 continue;
@@ -1519,7 +1588,7 @@ impl Builder<'_> {
                 continue;
             };
             let (keep, font) = *fonts.entry(g.font).or_insert_with(|| match self.file_fonts.get(&g.font) {
-                Some(font) => (font.is_some(), *font),
+                Some(program) => (program.is_some(), program.map(|p| p.font)),
                 None => (self.keeps_file_font(g.font, &o.glyph, &g.look), self.file_glyphs.font_index(&g.look.family, &g.look.style)),
             });
             if !keep {
@@ -1544,14 +1613,8 @@ impl Builder<'_> {
                 unfit = inked;
                 continue;
             };
-            let advance = o.file_advance();
-            if let Some(font) = font.filter(|&font| !self.file_glyphs.wants(font, ch)) {
-                unfit = self.file_glyphs.conflicts(font, ch, &outline, advance);
-                continue;
-            }
-            // Programs of the same family and style share one kept font.
-            let first = glyphs.entry((g.look.family.as_str(), g.look.style.as_str(), ch)).or_insert_with(|| (outline.clone(), advance));
-            unfit = *first != (outline, advance);
+            let glyph = FileGlyph { ch, outline, advance: o.file_advance() };
+            unfit = !self.file_glyphs.fits_with(font, (&g.look.family, &g.look.style), glyph, &mut new);
         }
         (kept, unfit || (seen_kept && seen_other), inked_space)
     }
@@ -1751,7 +1814,7 @@ impl Builder<'_> {
             return;
         }
         self.resume_span();
-        self.push_span_glyph(g, spaces, false, Self::flush_text);
+        self.push_span_glyph(g, (spaces, false), false, Self::flush_text);
         if let Some(line) = &mut self.text {
             line.has_type3 = true;
         }
@@ -1806,11 +1869,11 @@ impl Builder<'_> {
             self.end_fills();
         }
         let owner = self.actual.pending.is_some();
+        let kept = self.file_font(g.font, &outline.glyph, &g.look).is_some();
         // Nor does a stroke after a glyph over others go on a line below that one.
-        self.push_span_glyph(g, spaces, textless, |builder| builder.park_text(!stroking && !g.over));
+        self.push_span_glyph(g, (spaces, kept), textless, |builder| builder.park_text(!stroking && !g.over));
         self.keep_span_outline(g, outline);
         if g.look.fill.is_some() && !g.over {
-            let kept = self.file_fonts.get(&g.font).is_some_and(Option::is_some);
             self.actual.filled(g.place(), owner, shows, kept);
         }
     }
@@ -1890,10 +1953,11 @@ impl Builder<'_> {
 
     /// Add glyph `g` to the open line with the part of the replacement that is pending, or start
     /// another line with it after `finish` ends the open one. The glyph draws `spaces`
-    /// ([`SpanGlyph::spaces`]). A `textless` one goes on a line of such glyphs alone
-    /// ([`TextLine::textless`]).
-    fn push_span_glyph(&mut self, g: &SpanGlyph, spaces: Option<usize>, textless: bool, finish: impl FnOnce(&mut Self)) {
+    /// ([`SpanGlyph::spaces`]), and its font may be `kept` with the document. A `textless` one goes on a
+    /// line of such glyphs alone ([`TextLine::textless`]).
+    fn push_span_glyph(&mut self, g: &SpanGlyph, (spaces, kept): (Option<usize>, bool), textless: bool, finish: impl FnOnce(&mut Self)) {
         let part = self.actual.pending.take();
+        let by_type = part.as_ref().map(|part| part.end).filter(|_| !kept && g.paint().is_some());
         let text = part.clone().and_then(|part| self.actual.replacement.get(part)).unwrap_or_default().to_string();
         let content = match &part {
             Some(part) if part.start == 0 => TextContent::Actual(&text),
@@ -1925,7 +1989,14 @@ impl Builder<'_> {
         if part.as_ref().is_some_and(|part| part.start >= self.actual.last.start) {
             self.actual.unseen = g.paint().is_none();
         }
+        // The glyphs before it on its line may have left out characters of their own part.
+        if by_type.is_some() && !started {
+            self.note_undrawn();
+        }
         self.actual.placed(part, started);
+        if let Some(end) = by_type {
+            self.actual.drawn_by_type(end);
+        }
     }
 
     /// The open line ends: in a font kept with the document it comes in as outlines if it holds
@@ -1950,43 +2021,13 @@ impl Builder<'_> {
         let SpanOutline { glyph, m, stroke, ctm, overprint, text, .. } = o;
         let drawn = g.paint().cloned().map(|paint| (paint, stroke));
         let outline = glyph.outline();
-        // A font the file carries for a family that isn't available draws the replacement's
-        // characters with the glyphs gathered for them: the line keeps this glyph only where the
-        // replacement names its own characters and the font holds this glyph for them.
-        if let Some(font) = self.file_font(g.font, &glyph, &g.look) {
+        let painted = drawn.is_some();
+        if let Some(program) = self.file_font(g.font, &glyph, &g.look) {
+            let conflict = painted && self.span_file_glyph_conflicts(g, program, &outline, advance);
             if let Some(line) = &mut self.text {
-                line.file_font = true;
-            }
-            if drawn.is_some() {
-                let mut conflict = false;
-                let mut chars = g.own.chars();
-                let first = chars.next();
-                let multi_char = chars.next().is_some();
-                if let (Some(ch), false) = (first, multi_char) {
-                    if self.file_glyphs.wants(font, ch) {
-                        self.file_glyphs.add(font, FileGlyph { ch, outline: outline.clone(), advance });
-                    } else {
-                        conflict = self.file_glyphs.conflicts(font, ch, &outline, advance);
-                    }
-                }
-                if outline.elements().is_empty() {
-                    self.actual.note_blank();
-                } else {
-                    let index = self.actual.draws(&g.own).and_then(|index| self.actual.within_part(index));
-                    // The kept font stores only standalone glyphs.
-                    conflict |= index.is_none() || multi_char;
-                    // Where the file put the replacement's characters this glyph draws, so its
-                    // spacing (a `TJ` adjustment within the span) is kept.
-                    if let (Some(index), Some(line)) = (index, &mut self.text) {
-                        line.place_actual(index);
-                    }
-                }
-                if let Some(line) = &mut self.text {
-                    line.file_conflict |= conflict;
-                }
+                line.note_file_glyph(program, &outline, conflict);
             }
         }
-        let painted = drawn.is_some();
         self.text_glyphs.extend(glyph_run(&glyph, m, drawn, g.opacity, ctm, overprint, text));
         let mut ink = outline;
         if let Some(line) = &mut self.text
@@ -1997,16 +2038,37 @@ impl Builder<'_> {
             line.has_painted_ink |= painted;
         }
     }
+
+    /// Gather a painted glyph and match it against the replacement on its line.
+    fn span_file_glyph_conflicts(&mut self, g: &SpanGlyph, program: FileProgram, outline: &BezPath, advance: f64) -> bool {
+        let multi_char = g.own.chars().nth(1).is_some();
+        let single = !multi_char && !g.own.is_empty();
+        let conflict = single && !self.file_glyphs.gather_or_match(program, &g.own, outline, advance);
+        if outline.elements().is_empty() {
+            self.actual.note_blank();
+            return conflict;
+        }
+        let index = self.actual.draws(&g.own).and_then(|index| self.actual.within_part(index));
+        // Where the file put the replacement's characters this glyph draws, so its
+        // spacing (a `TJ` adjustment within the span) is kept.
+        if let (Some(index), Some(line)) = (index, &mut self.text) {
+            line.place_actual(index);
+        }
+        // A kept font draws the replacement here with standalone glyphs.
+        conflict || index.is_none() || multi_char
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{ActualText, Shown, new_with_strokes};
 
-    /// The new glyphs of an operator that fills and strokes are right before their strokes from the first one
-    /// on that takes a part of the replacement, with those drawn over others round the two. The new ones
-    /// before it stay before those. So are those of a stroke pass after other fills. The glyphs of other
-    /// operators, and of a pass with none over others, keep their order.
+    /// The new glyphs of an operator that fills and strokes are right before their strokes, and so are those
+    /// drawn over others, in the order of the file. Where a new one after those over others takes no part of
+    /// the replacement, the new ones from the first one on that takes one are right before their strokes,
+    /// with those drawn over others round the two, and the new ones before it stay before those. So are
+    /// those of a stroke pass after other fills. The glyphs of other operators, and of a pass with none over
+    /// others, keep their order, and a stroke over no fill of its operator comes after the others.
     #[test]
     fn new_glyphs_are_next_to_their_strokes() {
         // The glyphs of each pass in turn: those of `parts` take a part of the replacement, and the glyphs
@@ -2025,13 +2087,18 @@ mod tests {
         let strokes = |operator| Some((operator, true));
         for (parts, fill, stroke, want) in [
             ("a", "aob", "AOB", "oabABO"),
-            ("b", "aob", "AOB", "aobBAO"),
+            ("b", "aob", "AOB", "aAoObB"),
             ("b", "oab", "OAB", "oabABO"),
-            ("b", "abo", "ABO", "aobBAO"),
+            ("b", "ob", "OB", "oObB"),
+            ("b", "abo", "ABO", "abABoO"),
             ("", "aob", "AOB", "aobBAO"),
-            ("", "abo", "ABO", "aboABO"),
+            ("", "abo", "ABO", "abABoO"),
             ("", "oab", "OAB", "oabABO"),
             ("b", "ab", "AB", "abAB"),
+            // `b` stays with what is before it, and `c` starts text of its own.
+            ("c", "aoboc", "AOBOC", "aobBAOoOcC"),
+            // The fill of `c` adds nothing.
+            ("b", "abo", "CABO", "abABCoO"),
         ] {
             assert_eq!(order(parts, &[(fill, fills), (stroke, strokes(1))]), want, "{parts}: {fill} {stroke}");
         }

@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Patch Document",
         [],
         None,
-        "{uid, revision, identity (the document the caller's copy came from, as document.inspect or the last patch returned them: another document, or the same one after a revert, is an error, and a later revision too unless the patch carries keep), label?: undo step name (default \"Edit\"), extend?: step (the `step` an earlier patch reported: the patch adds to that undo step while it is the newest one, also once the edits after it are undone; otherwise it records its own), editLocked?: true lets the patch change locked art (for a client acting for the user, as a script does), remove?: [ids] (the last layer stays, unless the patch inserts another), replace?: [object JSON with its id (a container sent without its children keeps them; one sent with them holds only objects it held, in any order)], insert?: [{parent: id|null|{new: k} (null: the layer list; {new: k}: the k-th insert, an earlier one), index?: position among the parent's children (bottom first; default: on top), node: object JSON as document.node returns it (its ids are replaced with new ones)}], order?: [{parent: id|null|{new: k}, children: [id|{new: k}]}] (the parent's children become exactly these, bottom first; listed objects from elsewhere move here as they are. A compound path draws its paths with its own appearance. A path moved out keeps its own stored appearance, which Make Compound Path clears. To give it the compound path's fill and stroke, use replace with the compound path's appearance; {new: k} places the k-th insert), threads?: [[id|{new: k}]] (each list of frames, area type or type on a path, becomes one thread, in that order, which the threads they were in lose; a list of one frame takes it out of its thread; the stories flow again), keep?: {objects: [ids], lists: [parent id|null], patterns?: [names], symbols?: [names]} (what changed since the caller's copy of the document, which the patch leaves out, with the removes and the containers sent with their children that hold any of it), patterns?: [{name, tile?: [x, y, width, height], art?: [object JSON], tileType?: {type: grid|brickByRow|brickByColumn|hexByColumn|hexByRow, offset?: brick offset}, overlap?: {rightInFront?: bool, bottomInFront?: bool}, hSpacing?, vSpacing?, sizeTileToArt?: bool}] (a new pattern swatch, or an existing one's with what's given replaced and its other options kept; a tile given turns Size Tile to Art off), symbols?: [{name, art: object JSON}] (a new symbol, or an existing one's art, in the symbol's space, replaced: its instances keep their transforms; ruler guides in the art of a symbol or pattern are left out), images?: [{mime: image/…, dataBase64}] (encoded images the objects show, each kept under its content key, img and the 64-bit FNV-1a hash of its bytes in 16 hex digits, which an image object's key names)} applied in that order, the images, patterns and symbols first, as one undo step; art locked when the patch starts (a locked layer, group or object with all it holds) stays as it was but for its Lock and Show flags: a patch that changes it, moves it out of its layer or group, removes it, puts anything in it or changes a thread through it is an error and changes nothing (but with editLocked); what follows other art or a definition still does: an instance shows its symbol's new art, and a dimension of removed art loses its link; during an interaction (a drag) it applies beneath it, with no undo step of its own (label and extend don't apply), leaving out the objects, patterns and symbols the interaction changed too, and a patch that reshapes a path or a mesh, or gives the points of a blend's spine other numbers, ends a tool's drag of those points without keeping the drag (one that only moves the path, mesh or blend as a whole does not end it) → {uid, revision, identity (the base of the next patch), ids: [the new id of each insert, null for one left out], step?: the undo step the patch recorded or added to (left out when it changed nothing, and during an interaction), skipped?: [the objects left out, and the parents whose order it left out], skippedLayers?: true (it left out the layer list's order), skippedInserts?: [the inserts left out, by index: those into a container only the interaction's preview has, and in it], skippedPatterns?: [names], skippedSymbols?: [names]}",
+        "{uid, revision, identity (the document the caller's copy came from, as document.inspect or the last patch returned them: another document, or the same one after a revert, is an error, and a later revision too unless the patch carries keep), label?: undo step name (default \"Edit\"), extend?: step (the `step` an earlier patch reported: the patch adds to that undo step while it is the newest one, also once the edits after it are undone; otherwise it records its own), editLocked?: true lets the patch change locked art (for a client acting for the user, as a script does), remove?: [ids] (the last layer stays, unless the patch inserts another), replace?: [object JSON with its id (a container sent without its children keeps them; one sent with them holds only objects it held, in any order)], insert?: [{parent: id|null|{new: k} (null: the layer list; {new: k}: the k-th insert, an earlier one), index?: position among the parent's children (bottom first; default: on top), node: object JSON as document.node returns it (its ids are replaced with new ones)}], order?: [{parent: id|null|{new: k}, children: [id|{new: k}]}] (the parent's children become exactly these, bottom first; listed objects from elsewhere move here as they are. A compound path draws its paths with its own appearance. A path moved out keeps its own stored appearance, which Make Compound Path clears. To give it the compound path's fill and stroke, use replace with the compound path's appearance; {new: k} places the k-th insert), threads?: [[id|{new: k}]] (each list of frames, area type or type on a path, becomes one thread, in that order, which the threads they were in lose; a list of one frame takes it out of its thread; the stories flow again), keep?: {objects: [ids], lists: [parent id|null], patterns?: [names], symbols?: [names]} (what changed since the caller's copy of the document, which the patch leaves out, with the removes and the containers sent with their children that hold any of it), patterns?: [{name, tile?: [x, y, width, height], art?: [object JSON], tileType?: {type: grid|brickByRow|brickByColumn|hexByColumn|hexByRow, offset?: brick offset}, overlap?: {rightInFront?: bool, bottomInFront?: bool}, hSpacing?, vSpacing?, sizeTileToArt?: bool}] (a new pattern swatch, or an existing one's with what's given replaced and its other options kept; a tile given turns Size Tile to Art off), symbols?: [{name, art: object JSON}] (a new symbol, or an existing one's art, in the symbol's space, replaced: its instances keep their transforms; ruler guides in the art of a symbol or pattern are left out), images?: [{mime: image/…, dataBase64}] (encoded images the objects show, each kept under its content key, img and the 64-bit FNV-1a hash of its bytes in 16 hex digits, which an image object's key names)} applied in that order, the images, patterns and symbols first, as one undo step; art locked when the patch starts (a locked layer, group or object with all it holds) stays as it was but for its Lock and Show flags: a patch that changes it, moves it out of its layer or group, removes it, puts anything in it or changes a thread through it is an error and changes nothing (but with editLocked); what follows other art or a definition still does: an instance shows its symbol's new art, and a dimension of removed art loses its link; during an interaction (a drag) it applies beneath it, with no undo step of its own (label and extend don't apply), leaving out the objects, patterns and symbols the interaction changed too, and a patch that reshapes a path or a mesh, or gives the points of a blend's spine other numbers, ends a tool's drag of those points without keeping the drag (one that only moves the path, mesh or blend as a whole does not end it) → {uid, revision, identity (the base of the next patch; the revision can be older than the document's when the patch turned what a tool is dragging or drawing and the preview on show was applied again: read the document again, or send keep), ids: [the new id of each insert, null for one left out], step?: the undo step the patch recorded or added to (left out when it changed nothing, and during an interaction), skipped?: [the objects left out, and the parents whose order it left out], skippedLayers?: true (it left out the layer list's order), skippedInserts?: [the inserts left out, by index: those into a container only the interaction's preview has, and in it], skippedPatterns?: [names], skippedSymbols?: [names]}",
         has_doc,
         patch
     )]
@@ -117,7 +117,7 @@ struct Skipped {
 }
 
 fn patch(s: &mut Session, p: &Value) -> Result<Value> {
-    let label = p.get("label").and_then(Value::as_str).unwrap_or("Edit").to_owned();
+    let label = super::text_param(p, "label", CMD)?.unwrap_or("Edit").to_owned();
     let mut ops = parse(p)?;
     let keep = p.get("keep").filter(|keep| !keep.is_null()).map(Touched::parse).transpose()?;
     // The document the client's copy came from, as `document.inspect` or its last patch gave
@@ -282,7 +282,7 @@ fn parse(p: &Value) -> Result<Ops> {
             Ok(ImageBlob::new(mime, data))
         })
         .collect::<Result<Vec<_>>>()?;
-    let edit_locked = p.get("editLocked").and_then(Value::as_bool).unwrap_or(false);
+    let edit_locked = super::switch_or(p, "editLocked", false, CMD)?;
     Ok(Ops { remove, inserts, replaces, orders, threads, patterns, symbols, images, dropped: HashSet::new(), edit_locked })
 }
 
@@ -344,6 +344,7 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     // a blend sent without its keys has the ones it had.
     let kept = ops.replaces.iter().filter(|(node, keep)| *keep && has_starts(node));
     let mut numbered: Vec<_> = kept.filter_map(|(node, _)| Some((node.id, doc.children(Some(node.id))?.to_vec()))).collect();
+    let mut surfaces = changed_surfaces(doc, &ops.replaces);
     for (node, keep) in &ops.replaces {
         let node = placed_in(doc, node);
         replace(doc, node, *keep)?;
@@ -369,6 +370,13 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
         doc.insert(parent, index.unwrap_or(usize::MAX), node).map_err(|e| bad(CMD, format!("insert: {e}")))?;
     }
     let inserted: Vec<NodeId> = fresh.iter().flatten().copied().collect();
+    for node in inserted.iter().filter_map(|id| doc.node(*id)) {
+        node.walk(&mut |n| {
+            if n.extras().mockup.is_some() {
+                surfaces.push(n.id);
+            }
+        });
+    }
     // Text comes without its layout, which is a cache, so lay out what came:
     let mut written: Vec<NodeId> = ops.replaces.iter().map(|(node, _)| node.id).collect();
     written.extend(&inserted);
@@ -424,10 +432,27 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     if doc.layers.is_empty() {
         return Err(bad(CMD, "a document keeps at least one layer"));
     }
+    // Before the check of the locked art, which a new surface moves too.
+    for id in surfaces {
+        super::mockup::lay(doc, id, CMD)?;
+    }
     if let Some(locked) = locked {
         locked.check(doc, orders.iter().filter_map(|(parent, _)| *parent))?;
     }
     Ok(fresh.iter().map(|id| id.map(|id| id.0)).collect())
+}
+
+/// The Mockups in `replaces` whose surface is not the one they have in `doc`.
+fn changed_surfaces(doc: &Document, replaces: &[(Node, bool)]) -> Vec<NodeId> {
+    let mut ids = vec![];
+    for (node, _) in replaces {
+        node.walk(&mut |n| {
+            if n.extras().mockup.is_some() && doc.node(n.id).is_some_and(|old| old.extras().mockup != n.extras().mockup) {
+                ids.push(n.id);
+            }
+        });
+    }
+    ids
 }
 
 /// The art locked before a patch: each locked layer, group or object, with what it holds,
@@ -684,6 +709,12 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     if *it.selection != base_selection {
         it.selection = Arc::new(base_selection);
     }
+    it.move_box = std::sync::OnceLock::new();
+    // A queued preview runs on the patched document. One on show was patched as it is, and runs again
+    // when the patch turned what it edits ([`Session::patch_beneath`]).
+    if it.preview_queued {
+        it.keep_preview_on_canvas();
+    }
     st.doc = preview;
     st.selection = selection;
     st.selection.prune(&st.doc);
@@ -704,6 +735,7 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     if let Some(warning) = wrap_warning {
         s.note_settled_warning(warning);
     }
+    s.clear_deferred_overlay_cache();
     let open = s.active().and_then(|st| st.interaction.as_ref());
     let numbers = open.map_or(DragNumbers::Hold, |it| drag_numbers(&*s.tool, s.tool_drag, it, &began, &dragged, &it.doc, true));
     match numbers {
@@ -807,6 +839,13 @@ pub fn changes_between(before: &Document, now: &Document) -> Value {
     let mut touched = Touched::default();
     touched.changes(before, now);
     touched.to_json()
+}
+
+/// The containers whose child lists differ between the two documents.
+pub(crate) fn changed_child_lists(before: &Document, now: &Document) -> impl Iterator<Item = NodeId> {
+    let mut touched = Touched::default();
+    touched.changes(before, now);
+    touched.lists.into_iter().flatten()
 }
 
 /// What changed between two versions of a document: the nodes that are not the same, or gone
@@ -971,10 +1010,21 @@ fn rect(v: &Value) -> Option<Rect> {
     ([x, y, x1, y1].iter().all(|n| n.is_finite()) && x1 > x && y1 > y).then(|| Rect::new(x, y, x1, y1))
 }
 
-/// An object from the client, its values kept within their ranges as a file's are. The JSON holds
-/// each clip's clipping path first, as `document.node` gives it; it goes back on top, marked.
+/// An object from the client, its values kept within their ranges as a file's are. Settings of a
+/// Mockup or a distortion of an image that can't be used are an error, and so are matched points of a
+/// blend that can't be read, where a file opens without them. The JSON holds each clip's clipping
+/// path first, as `document.node` gives it; it goes back on top, marked.
 fn parse_node(json: Value, key: &str) -> Result<Node> {
-    let mut node = Node::from_value(json).map_err(|e| bad(CMD, format!("{key}: {e}")))?;
+    let (node, lost) = vectorcraft_doc::lost::counting(|| Node::from_value(json));
+    let mut node = node.map_err(|e| bad(CMD, format!("{key}: {e}")))?;
+    let unusable = [
+        (lost.mockups, "the settings of a Mockup"),
+        (lost.distortions, "the distortion of an image"),
+        (lost.blends, "the matched points of a blend"),
+    ];
+    if let Some((_, what)) = unusable.iter().find(|(count, _)| *count > 0) {
+        return Err(bad(CMD, format!("{key}: {what} can't be used")));
+    }
     node.keep_values_in_range();
     node.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     Ok(node)
@@ -1056,9 +1106,12 @@ fn settle_lists(doc: &mut Document, parents: HashSet<Option<NodeId>>) -> Result<
         let in_compound = node.is_some_and(|node| matches!(node.kind, NodeKind::Compound { .. }));
         if let Some(NodeKind::Repeat(repeat)) = node.map(|node| &node.kind)
             && let Some(boundary) = repeat.boundary()
-            && !super::repeater::boundary_kind(boundary)
+            && !vectorcraft_doc::repeater::can_bound(boundary)
         {
-            return Err(bad(CMD, format!("object {}: a Repeater's last object is its boundary, a path or compound path", boundary.id)));
+            return Err(bad(
+                CMD,
+                format!("object {}: a Repeater's last object is its boundary, a path, compound path, text object or image", boundary.id),
+            ));
         }
         let children = doc.children(parent).map(Vec::as_slice).unwrap_or_default();
         for child in children {

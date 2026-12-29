@@ -61,8 +61,8 @@
 //!   in view-number order, and none without one. View objects keep their window's identity when
 //!   windows are renumbered. The screen mode is the app's:
 //!   setting it on one view sets it on every view. Its `zoom` is 1 at the window's displayed 100%;
-//!   the physical camera scale ranges from 0.0313 to 640 on a standard canvas and from 0.000001
-//!   to 100,000 on an infinite canvas. The allowed zoom ratios account for the window's display
+//!   the physical camera scale ranges from 0.0313 to 640 on a standard canvas, from 0.00313 to 640
+//!   on a Large Canvas and from 0.000001 to 100,000 on an infinite canvas. The allowed zoom ratios account for the window's display
 //!   density with Display Print Size at 100% Zoom enabled. `screenMode` reads
 //!   Presentation Mode as `ScreenMode.FULLSCREEN`. Changing a view runs no command, is not
 //!   undoable and stays when the run fails.
@@ -2195,11 +2195,13 @@ fn view_zoom(h: &Host, a: &[Data]) -> Answer {
     Ok(num(v.zoom))
 }
 
+/// Sets the view's zoom factor within the document's own zoom range (wider in Large Canvas mode
+/// and on infinite canvases).
 fn view_set_zoom(h: &Host, a: &[Data]) -> Answer {
     let (doc, id, v) = this_view(h, a)?;
     let z = number(arg(a, 1), "zoom")?;
-    let canvas = with_doc(h, doc, |_, st| st.doc.canvas);
-    let (min, max) = WindowView { canvas, ..v }.zoom_range();
+    let (canvas, large) = with_doc(h, doc, |_, st| (st.doc.canvas, !st.doc.canvas.is_infinite() && st.doc.is_large_canvas()));
+    let (min, max) = WindowView { canvas, ..v }.zoom_range_for(large);
     if !(min..=max).contains(&z) {
         return Err(HostError::Range(format!("zoom must be from {min} to {max}")));
     }

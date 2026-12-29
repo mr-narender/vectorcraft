@@ -227,6 +227,11 @@ pub struct Highlights {
 static NEXT_HIGHLIGHTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// The revision of a new set of outlines the canvas shows, never given to another set.
+pub(crate) fn next_outlines_revision() -> u64 {
+    NEXT_HIGHLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`Highlights`] with no outline, shared so the frames that show none allocate nothing.
 static NO_HIGHLIGHTS: std::sync::LazyLock<std::sync::Arc<Highlights>> = std::sync::LazyLock::new(Default::default);
 
@@ -243,7 +248,7 @@ impl Highlights {
                 None => groups.push((color, vec![path])),
             }
         }
-        let revision = NEXT_HIGHLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let revision = next_outlines_revision();
         std::sync::Arc::new(Highlights { revision, groups: groups.into_iter().map(|(c, paths)| (c, paths.into())).collect() })
     }
 
@@ -1335,8 +1340,9 @@ impl GiveContext<'_> {
         }
     }
 
+    /// The transform the command recorded for object `id`, scaled as an edit of a peer repeats it.
     fn recorded_transform(&self, id: NodeId) -> Option<(Affine, Scaling)> {
-        self.mesh_effect.transform(self.before, id)
+        self.mesh_effect.transform(self.before, id).map(|(xf, scaling)| (xf, scaling.for_edit()))
     }
 
     fn transform_in_peer_frame(&self, xf: Affine) -> Affine {

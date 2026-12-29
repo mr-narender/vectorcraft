@@ -1033,6 +1033,10 @@ fn kept_vertical_pdf(content: &str) -> Vec<u8> {
 }
 
 fn kept_cid_pdf(content: &str, resources: &str, encoding: &str, mappings_count: usize, mappings: &str) -> Vec<u8> {
+    kept_cid_pdf_with_program(content, resources, encoding, mappings_count, mappings, &crate::tests::live_text::uninstalled_serif())
+}
+
+fn kept_cid_pdf_with_program(content: &str, resources: &str, encoding: &str, mappings_count: usize, mappings: &str, program: &[u8]) -> Vec<u8> {
     let font =
         format!("<< /Type /Font /Subtype /Type0 /BaseFont /SourceSerif9-Regular /Encoding /{encoding} /DescendantFonts [6 0 R] /ToUnicode 9 0 R >>");
     let descendant = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SourceSerif9-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /CIDToGIDMap /Identity /DW 1000 >>".to_vec();
@@ -1040,7 +1044,7 @@ fn kept_cid_pdf(content: &str, resources: &str, encoding: &str, mappings_count: 
     let map = format!(
         "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange {mappings_count} beginbfchar {mappings} endbfchar endcmap end end"
     );
-    let extra = [descendant, descriptor, stream("", &crate::tests::live_text::uninstalled_serif()), stream("", map.as_bytes())];
+    let extra = [descendant, descriptor, stream("", program), stream("", map.as_bytes())];
     custom_pdf(content, font.as_bytes(), resources, &extra)
 }
 
@@ -1263,6 +1267,59 @@ fn a_conflicting_visible_glyph_leaves_the_replacement_in_invisible_type() {
     }
 }
 
+#[test]
+fn an_unwritable_visible_glyph_leaves_the_replacement_in_invisible_type() {
+    let source = crate::tests::live_text::uninstalled_serif();
+    let font = skrifa::FontRef::new(&source).unwrap();
+    // At 48 units per em, A still fits the kept font, but the wider W exceeds its coordinate limit.
+    let mut head = font.table_data(skrifa::Tag::new(b"head")).unwrap().as_bytes().to_vec();
+    head[18..20].copy_from_slice(&48u16.to_be_bytes());
+    let program = vectorcraft_text::test_fonts::with_tables(&source, &[(b"head", Some(head))]).unwrap();
+    let [a, w] = ['A', 'W'].map(|c| kept_glyph(c).0);
+    let mappings = format!("<{a:04X}> <0041> <{w:04X}> <0057>");
+    let show = format!("1 0 0 1 20 600 Tm <{w:04X}> Tj");
+    let content = format!("/F 4 Tf <{a:04X}> Tj /Span << /ActualText (W) >> BDC 3 Tr {show} 0 Tr {show} EMC");
+    let bytes = kept_cid_pdf_with_program(&content, "", "Identity-H", 2, &mappings, &program);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["A", "W"], "{:?}", report.warnings);
+    assert!(texts(&report)[1].first_style().fill.is_none());
+    assert!(path_ink(&report).is_some(), "the visible W is an outline");
+    // Without the invisible W the line has no type that could draw another glyph.
+    let content = format!("/F 4 Tf <{a:04X}> Tj /Span << /ActualText (W) >> BDC {show} EMC");
+    let bytes = kept_cid_pdf_with_program(&content, "", "Identity-H", 2, &mappings, &program);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(lines(&report), ["A"], "{:?}", report.warnings);
+    assert!(path_ink(&report).is_some(), "the only W is an outline");
+}
+
+/// The visible glyphs of a span take the replacement only when the kept fonts have room for all their
+/// new characters together. Otherwise the invisible type keeps it and they come in as outlines.
+#[test]
+fn visible_glyphs_past_the_glyph_limit_leave_the_replacement_in_invisible_type() {
+    use crate::import_fonts::TEST_MAX_GLYPHS;
+
+    let most = TEST_MAX_GLYPHS.get();
+    // The text drawn before the span, the replacement, the most glyphs, and whether the visible glyphs take it.
+    for (before, replacement, max, taken) in
+        [("", "AB", 1, false), ("", "ABA", 2, true), ("C", "AB", 2, false), ("C", "AB", 3, true), ("AB", "AB", 2, true)]
+    {
+        let content = format!(
+            "({before}) Tj /Span << /ActualText ({replacement}) >> BDC 3 Tr 1 0 0 1 20 600 Tm ({replacement}) Tj 0 Tr 1 0 0 1 20 500 Tm ({replacement}) Tj EMC"
+        );
+        TEST_MAX_GLYPHS.set(max);
+        // On this thread, which has the lowered limit.
+        let report = crate::import::read(&kept_pdf(&content), &ImportOptions::default());
+        TEST_MAX_GLYPHS.set(most);
+        let report = report.unwrap();
+        let case = format!("{before} {replacement} {max}: {:?}", report.warnings);
+        let texts = texts(&report);
+        let span = texts.last().unwrap();
+        assert_eq!(span.plain_text(), replacement, "{case}");
+        assert_eq!(!span.first_style().fill.is_none(), taken, "{case}: the type is visible");
+        assert_eq!(path_ink(&report).is_none(), taken, "{case}: outlines of the visible glyphs");
+    }
+}
+
 /// Visible glyphs in a kept font take the whole replacement, even when they appear on separate lines.
 #[test]
 fn visible_lines_take_the_replacement_from_one_invisible_line_in_a_kept_font() {
@@ -1414,6 +1471,30 @@ fn a_span_over_two_lines_stays_type_in_a_kept_font() {
         assert!(text.file_fonts.is_some(), "{:?} in the kept font", text.plain_text());
     }
     assert!(!report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+}
+
+/// The lines of a span in an installed font draw their parts of its ActualText, so those in a font kept
+/// with the document before and after them stay type in that font, also where the installed one draws its
+/// part with a glyph for another character. So does the installed one at the end of the span.
+#[test]
+fn a_line_in_an_installed_font_leaves_the_other_lines_of_a_span_type_in_a_kept_font() {
+    let installed = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec();
+    let kept = "0 -100 Td /F 20 Tf";
+    let other = "0 -100 Td /I gs";
+    for (content, want) in [
+        (format!("/Span << /ActualText (ab) >> BDC /I gs (a) Tj {kept} (b) Tj EMC (c) Tj"), vec![("a", false), ("bc", true)]),
+        (format!("/Span << /ActualText (ab) >> BDC (a) Tj {other} (b) Tj EMC"), vec![("a", true), ("b", false)]),
+        (format!("/Span << /ActualText (abc) >> BDC (a) Tj {other} (b) Tj {kept} (c) Tj EMC"), vec![("a", true), ("b", false), ("c", true)]),
+        (format!("/Span << /ActualText (ab) >> BDC /I gs (A) Tj {kept} (b) Tj EMC"), vec![("a", false), ("b", true)]),
+    ] {
+        let bytes = kept_pdf_with(&content, "/ExtGState << /I << /Font [8 0 R 20] >> >>", std::slice::from_ref(&installed));
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let got: Vec<(String, bool)> = texts(&report).iter().map(|text| (text.plain_text(), text.file_fonts.is_some())).collect();
+        let want: Vec<(String, bool)> = want.into_iter().map(|(text, kept)| (text.to_string(), kept)).collect();
+        assert_eq!(got, want, "{content}: {:?}", report.warnings);
+        assert!(!report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{content}: {:?}", report.warnings);
+        assert_no_outline(&report);
+    }
 }
 
 /// In a font kept with the document, a glyph of a span drawn on a line after the one its
