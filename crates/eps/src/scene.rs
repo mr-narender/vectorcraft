@@ -39,7 +39,7 @@ use crate::{EpsOptions, Level, Overprint};
 
 mod tile_cuts;
 
-use tile_cuts::{CutTiles, TILES_KNOCK_OUT, TileCuts};
+use tile_cuts::{CutTiles, KnownCuts, TILES_KNOCK_OUT, TileCuts};
 
 /// How deep symbols and brush art may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 8;
@@ -684,6 +684,8 @@ pub(crate) struct Scene<'a> {
     pending: usize,
     /// What the tiles of the page's pattern fills may still hold.
     tile_work: TileWork,
+    /// The cuts of the overprinting pattern fills in pattern tiles ([`Self::tile_cuts`]).
+    known_cuts: KnownCuts,
     /// The most the page body may grow to ([`MAX_BODY`]).
     max_body: usize,
     /// How many times something was left out at that limit.
@@ -719,6 +721,10 @@ pub(crate) struct Scene<'a> {
     /// device separates: where it is paper white it puts none of the plate's ink down, and the
     /// plate below it is left as it is ([`Self::inked_spans`]).
     keep_below: bool,
+    /// The tiles of an overprinting pattern are being drawn on a plate: their art without the
+    /// plate's ink, which the separator has marked ([`Self::leaves_ink`]), leaves the plate below
+    /// the pattern as it is.
+    tiles_keep_below: bool,
     /// While a gradient along or across a stroke or a composite print job is written: a gradient
     /// that mixes a spot ink with colors written in RGB, or with one named for a process ink, is
     /// written in the colors it shows, without the ink ([`Self::ink_stops`]).
@@ -773,6 +779,7 @@ impl<'a> Scene<'a> {
             placements: vec![],
             pending: 0,
             tile_work: TileWork::default(),
+            known_cuts: KnownCuts::default(),
             max_body: MAX_BODY,
             left_out: 0,
             cut_short: false,
@@ -788,6 +795,7 @@ impl<'a> Scene<'a> {
             mesh_spot_plates: OnceCell::new(),
             stopped: None,
             keep_below: false,
+            tiles_keep_below: false,
             process_rgb_mixes: false,
             overprinting: false,
             brush_overprints: false,
@@ -879,6 +887,17 @@ impl<'a> Scene<'a> {
         }
         let encodes = self.encodes;
         (self.page(), encodes)
+    }
+
+    /// [`Self::run`], with how many times the scene searched the art of a pattern for cuts.
+    #[cfg(test)]
+    pub fn run_counting_cut_searches(mut self) -> (Page, usize) {
+        let doc = self.doc;
+        for l in &doc.layers {
+            self.node(l, false);
+        }
+        let searches = self.known_cuts.searches;
+        (self.page(), searches)
     }
 
     pub fn run(mut self) -> Page {
@@ -1132,6 +1151,13 @@ impl<'a> Scene<'a> {
     fn overprints(&self, overprint: bool, paint: &Paint) -> bool {
         let discarded = !self.plate && self.doc.setup.discard_white_overprint && vectorcraft_doc::overprint::is_white(paint) && !self.spot_ink(paint);
         (overprint || self.brush_overprints) && !discarded
+    }
+
+    /// Whether a fill or stroke of `paint` marked to overprint (`overprint`) is art of an overprinting
+    /// pattern's tile that has none of the plate's ink: it is left out, and the art below it in the
+    /// tiles is cut to its outline ([`Self::tile_cuts`]).
+    fn leaves_ink(&self, overprint: bool, paint: &Paint) -> bool {
+        self.tiles_keep_below && overprint && vectorcraft_doc::overprint::is_white(paint)
     }
 
     /// Whether `paint` is a tint above 0% of a spot swatch with a solid color, which the page writes
@@ -1452,13 +1478,13 @@ impl<'a> Scene<'a> {
 
     /// Fill `bp` (by `rule`) with paint `p`; `bounds` places unplaced gradients and patterns.
     fn fill(&mut self, bp: &BezPath, rule: FillRule, p: &Paint, bounds: Rect, overprint: bool) {
-        if p.is_none() {
+        if p.is_none() || self.leaves_ink(overprint, p) {
             return;
         }
         if let Paint::Gradient(g) = p
             && g.contour().is_some()
         {
-            self.contour_fill(g, bp, rule, overprint);
+            self.contour_fill(g, bp, rule, overprint || self.tiles_keep_below);
             return;
         }
         let on = self.overprint_on(overprint);
@@ -1559,9 +1585,11 @@ impl<'a> Scene<'a> {
 
     /// [`Self::paint_area`] for a fill or stroke that overprints when `overprint` is true.
     fn paint_overprinting(&mut self, overprint: bool, p: &Paint, bounds: Rect, area: Rect) {
-        let keep = std::mem::replace(&mut self.keep_below, self.plate && overprint);
+        let outer = (self.keep_below, self.tiles_keep_below);
+        self.keep_below = self.plate && (overprint || self.tiles_keep_below);
+        self.tiles_keep_below = self.keep_below && matches!(p, Paint::Pattern { .. });
         self.paint_area(p, bounds, area);
-        self.keep_below = keep;
+        (self.keep_below, self.tiles_keep_below) = outer;
     }
 
     /// Paint all of `area` (inside the current clip) with gradient or pattern `p`, placed on
@@ -1580,12 +1608,13 @@ impl<'a> Scene<'a> {
                     if offsets.is_empty() && def.exceeds_tile_limit(*xf, area) {
                         self.one_paint_pattern(def, bounds, area, [PATTERN_TILES, PATTERN_OFF_PLATE]);
                     } else if self.tiles_fit(def, *xf, offsets.len()) {
-                        self.tiles(def, *xf, &offsets);
+                        self.tiles(def, *xf, &offsets, area);
                     } else {
                         // The tiles that reach the page can fit where all of them don't.
-                        let on_page = def.offsets_placed(*xf, area.intersect(self.region));
+                        let shown = area.intersect(self.region);
+                        let on_page = def.offsets_placed(*xf, shown);
                         if on_page.len() < offsets.len() && self.tiles_fit(def, *xf, on_page.len()) {
-                            self.tiles(def, *xf, &on_page);
+                            self.tiles(def, *xf, &on_page, shown);
                         } else {
                             self.one_paint_pattern(def, bounds, area, [TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE]);
                         }
@@ -1643,24 +1672,26 @@ impl<'a> Scene<'a> {
     }
 
     /// Draw the tiles of `def`, placed by `paint_xf`, at `offsets`
-    /// ([`PatternDef::offsets_covering`]), inside the current clip. Each is drawn in the space its
+    /// ([`PatternDef::offsets_covering`]), inside the current clip and `area`. Each is drawn in the space its
     /// art is stored in, under the tile's placement, as the canvas draws it: its strokes, dashes,
     /// brush art and symbols take the pattern's scale with it.
     /// The tiles of an overprinting fill overprint what is below it, and their objects cover each other
     /// ([`Self::tile_cuts`]). When part of tiles cut that way is left out at the page limit, [`Self::node`]
     /// leaves out the object they fill.
-    fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2]) {
-        match self.tile_cuts(def, paint_xf, offsets) {
+    fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2], area: Rect) {
+        match self.tile_cuts(def, paint_xf, offsets, area) {
             TileCuts::Apart => self.draw_tiles(def, paint_xf, offsets, None),
             TileCuts::Cut(cuts) => {
                 let left_out = self.left_out;
-                self.draw_tiles(def, paint_xf, offsets, Some(&cuts));
+                self.draw_tiles(def, paint_xf, offsets, Some(cuts.as_ref()));
                 // What is left out at the page limit may have covered an object that was cut for it.
                 self.cut_short |= self.left_out > left_out;
             }
             TileCuts::Mixed => {
                 self.warn(TILES_KNOCK_OUT);
+                let outer = std::mem::replace(&mut self.tiles_keep_below, false);
                 self.knocked_out(|s| s.draw_tiles(def, paint_xf, offsets, None));
+                self.tiles_keep_below = outer;
             }
         }
     }
@@ -1745,6 +1776,9 @@ impl<'a> Scene<'a> {
         }
         self.note_item(st.opacity, st.blend);
         let overprint = self.overprints(st.overprint, &st.paint);
+        if self.leaves_ink(overprint, &st.paint) {
+            return;
+        }
         let paint_bounds = st.paint_bounds(bounds);
         if paints_area(&st.paint) {
             // The area the stroke paints, as Outline Stroke makes it, painted with the pattern's
@@ -1917,6 +1951,9 @@ impl<'a> Scene<'a> {
         }
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
+        // The separator leaves out the art without the plate's ink of a stroke that overprints.
+        let kept = self.tiles_keep_below.then(|| StrokeLayer { overprint: true, ..st.clone() });
+        let st = kept.as_ref().unwrap_or(st);
         let plate = doc.brush_plate.as_ref().filter(|plate| self.plate && plate.is_postscript());
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
@@ -2024,7 +2061,9 @@ impl<'a> Scene<'a> {
             }
             let overprint = self.overprints(run.style.overprint_fill, &run.style.fill);
             if fonts.is_none() {
-                self.fill(outlined.fill_with_stroke(), FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
+                if !run.style.fill.is_none() {
+                    self.fill(outlined.fill_with_stroke(), FillRule::NonZero, &run.style.fill, layout.bounds, overprint);
+                }
             } else {
                 self.show(&shown, &run.style.fill, overprint);
                 if !art.elements().is_empty() {
@@ -2049,13 +2088,13 @@ impl<'a> Scene<'a> {
         if items.is_empty() {
             return;
         }
-        let filled = all.fill_with_stroke();
+        let filled = std::cell::LazyCell::new(|| all.fill_with_stroke());
         for item in items.iter().filter(|i| i.opacity() > 0.0) {
             match item {
                 AppearanceItem::Fill(fl) if fl.visible && !fl.paint.is_none() => {
                     self.note_item(fl.opacity, fl.blend);
                     let overprint = self.overprints(fl.overprint, &fl.paint);
-                    self.fill(filled, FillRule::NonZero, &fl.paint, tb, overprint);
+                    self.fill(*filled, FillRule::NonZero, &fl.paint, tb, overprint);
                 }
                 AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() && st.width > 0.0 && st.width.is_finite() => {
                     self.stroke(all.stroke(), FillRule::NonZero, st, tb);
@@ -2083,7 +2122,7 @@ impl<'a> Scene<'a> {
     /// job's fonts in solid paint `p`: each glyph at its own place, through a font made for its
     /// size and slant.
     fn show(&mut self, glyphs: &[(usize, f64, &vectorcraft_text::PositionedGlyph)], p: &Paint, overprint: bool) {
-        if glyphs.is_empty() {
+        if glyphs.is_empty() || self.leaves_ink(overprint, p) {
             return;
         }
         let on = self.overprint_on(overprint);
@@ -2569,6 +2608,9 @@ impl<'a> Scene<'a> {
     /// both levels; a diamond: four linear gradients, [`Self::diamond_quadrants`]). Overprinting
     /// on a plate, it is clipped to the levels where it puts ink down ([`Self::inked_spans`]).
     fn gradient(&mut self, g: &GradientPaint, bounds: Rect, area: Rect) {
+        // Smooth PostScript shadings need a nonzero interval for the color that they pad.
+        let padded = if self.smooth_gradients() { g.with_hard_padding(bounds, 1e-5) } else { None };
+        let g = padded.as_ref().unwrap_or(g);
         let geom = g.resolve(bounds);
         // One mixed around the hue wheel that reflects is repeated from its curve's stops, which
         // keep no swatch links: the warning [`Self::ink_stops`] gives the others.
