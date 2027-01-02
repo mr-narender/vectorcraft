@@ -19,6 +19,11 @@ impl<T> Shared<T> {
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         Arc::ptr_eq(&a.0, &b.0)
     }
+    /// A weak reference to the value: it keeps the allocation, so the value's address names it
+    /// while the reference is kept, but not the value.
+    pub fn downgrade(this: &Self) -> std::sync::Weak<T> {
+        Arc::downgrade(&this.0)
+    }
 }
 
 impl<T> std::ops::Deref for Shared<T> {
@@ -127,8 +132,8 @@ mod tests {
         d.swatches.push(swatch);
         d.swatch_groups.truncate(1);
         d.graphic_styles.truncate(2);
-        d.char_styles.push(TextStyleDef { name: "Emphasis".into(), attrs: json!({"size": 14}).as_object().cloned().unwrap_or_default() });
-        d.para_styles.push(TextStyleDef { name: "Body".into(), attrs: Default::default() });
+        d.char_styles.push(TextStyleDef::new("Emphasis", json!({"size": 14}).as_object().cloned().unwrap_or_default()));
+        d.para_styles.push(TextStyleDef::new("Body", Default::default()));
         d.saved_selections.push(SavedSelection { name: "Saved".into(), objects: vec![NodeId(1)] });
         d.variables.variables.push(Variable { name: "Name".into(), kind: VariableKind::Text });
         d.variables.bindings.entry(NodeId(1)).or_default().insert("Name".into());

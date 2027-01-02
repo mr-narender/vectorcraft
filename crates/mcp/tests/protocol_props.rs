@@ -4,6 +4,9 @@
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
+use common::TempFolder;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
@@ -33,7 +36,20 @@ fn call(s: &mut Server, name: &str, args: Value) -> Value {
 fn document(s: &mut Server) -> Document {
     let v = rpc(s, 2, "resources/read", json!({"uri": "vectorcraft://document/json"}));
     let text = v["result"]["contents"][0]["text"].as_str().unwrap_or_else(|| panic!("{v}"));
-    serde_json::from_str(text).expect("document JSON")
+    // The resource uses native file order.
+    paths_on_top(serde_json::from_str(text).expect("document JSON"))
+}
+
+/// `doc` with each clipping path on top of its clip's art. A command can leave one under the art in
+/// an open document, where the resource does not tell, so documents are compared in this order.
+fn paths_on_top(mut doc: Document) -> Document {
+    vectorcraft_format::put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
+    doc
+}
+
+/// The active document of `s` as [`document`] gives the server's.
+fn local_document(s: &vectorcraft_engine::Session) -> Document {
+    paths_on_top(Document::clone(&s.doc().unwrap().doc))
 }
 
 fn doc_uri_json(s: &mut Server) -> String {
@@ -98,7 +114,7 @@ fn tool_definitions_are_valid() {
 
 #[test]
 fn every_tool_survives_empty_and_junk_arguments() {
-    let dir = vectorcraft_testkit::temp_dir("mcp-junk");
+    let dir = TempFolder::new("mcp-junk");
     let safe = dir.join("junk.vectorcraft").to_string_lossy().to_string();
     let mut failures = vec![];
     for t in tool_definitions() {
@@ -159,6 +175,35 @@ fn files_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
+#[test]
+fn clipping_resource_matches_local_state_after_offset_and_new_art() {
+    use vectorcraft_testkit::strategies::Op;
+    let ops = [
+        Op::Rect(0.0, 0.0, 97.34728259463317, 16.989273513832785),
+        Op::Offset(0.0),
+        Op::Rect(0.0, 0.0, 1.0, 1.0),
+        Op::Batch(vec![Op::SelectSet(vec![3, 7])]),
+        Op::Clip,
+        Op::Rect(0.0, 0.0, 1.0, 92.37248073003221),
+    ];
+    let mut srv = server();
+    let mut local = vectorcraft_engine::Session::new();
+    let remote = document(&mut srv);
+    vectorcraft_testkit::fixtures::exec(&mut local, "file.new", json!({"width":612,"height":792,"created":remote.metadata.created}));
+    for op in ops {
+        let (id, params) = op.command(&local);
+        let ok = local.execute(&id, &params).is_ok();
+        let reply = call(&mut srv, "run_command", json!({"command":id,"params":params}));
+        assert_eq!(ok, reply["result"]["isError"] != json!(true));
+    }
+    let (remote, local) = (doc_json(&document(&mut srv)), doc_json(&local_document(&local)));
+    assert!(
+        vectorcraft_testkit::invariants::json_approx_eq(&remote, &local, 1e-12),
+        "{}",
+        vectorcraft_testkit::invariants::first_diff(&local, &remote, "$")
+    );
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
 
@@ -169,11 +214,11 @@ proptest! {
         tail in junk_tail(),
         tool in prop::sample::select(vec!["open_file", "save_file", "export", "screenshot"]),
     ) {
-        let base = vectorcraft_testkit::temp_dir("mcp-confined");
+        let base = TempFolder::new("mcp-confined");
         let root = base.join("a/b/c/root");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(base.join("outside")).unwrap();
-        let roots = vectorcraft_engine::file_access::AutomationRoots::new(Some(root.as_path()), Some(root.as_path())).unwrap();
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[root.as_path()]).unwrap();
         let mut s = Server::new(Box::new(Headless::with_document().with_automation_roots(roots)));
         let path = format!("{}{}{tail}", root.display(), std::path::MAIN_SEPARATOR);
         let r = catch_quiet(|| call(&mut s, tool, json!({"path": path})));
@@ -216,6 +261,70 @@ fn framing_never_panics_on_malformed_messages() {
     rpc(&mut s, 7, "ping", json!({}));
 }
 
+/// One line of [`limits_and_envelopes_answer_each_line_once`]: `(the line, what must answer it)`.
+/// The limits are written out here (64 messages, 256 steps, 16 MiB): they are the protocol that
+/// `docs/mcp.md` promises, so changing one must fail a test.
+fn limit_line(kind: u8, n: usize, id: u64) -> (String, Value) {
+    let ping = |id: Value| json!({"jsonrpc": "2.0", "id": id, "method": "ping", "params": {}});
+    match kind {
+        0 => (ping(json!(id)).to_string(), json!("result")),
+        // No envelope, or another version: refused when it has an id, ignored when it has none.
+        1 => (json!({"id": id, "method": "ping"}).to_string(), json!(-32600)),
+        2 => (json!({"jsonrpc": "1.0", "id": id, "method": "tools/call", "params": {"name": "undo", "arguments": {}}}).to_string(), json!(-32600)),
+        3 => (json!({"method": "notifications/initialized"}).to_string(), Value::Null),
+        // A batch answers each message, or is refused whole past 64.
+        4 => {
+            let n = 1 + n % 80;
+            (Value::Array((0..n).map(|i| ping(json!(i))).collect()).to_string(), if n > 64 { json!(-32600) } else { json!(n) })
+        }
+        // command_batch refuses more than 256 steps before running any.
+        5 => {
+            let n = 250 + n % 12;
+            let steps: Vec<Value> = (0..n).map(|_| json!({"id": "select.all"})).collect();
+            let call =
+                json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "command_batch", "arguments": {"steps": steps}}});
+            (call.to_string(), json!(if n > 256 { "tool error" } else { "result" }))
+        }
+        // A line past 16 MiB is answered and skipped.
+        _ => ("x".repeat(16 * 1024 * 1024 + 1 + n), json!(-32600)),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+
+    /// The limits and the envelope check (#1727, #1728), from the outside: whatever mix of lines
+    /// arrives, each is answered once (never, for a notification), the server goes on serving
+    /// after every refusal, and no refused line edits the document or initializes the server.
+    #[test]
+    fn limits_and_envelopes_answer_each_line_once(kinds in prop::collection::vec((0u8..6, 0usize..400), 1..12), overlong_at in prop::option::of(0usize..12)) {
+        let mut lines: Vec<(String, Value)> = kinds.iter().enumerate().map(|(i, &(kind, n))| limit_line(kind, n, i as u64)).collect();
+        if let Some(at) = overlong_at {
+            lines.insert(at.min(lines.len()), limit_line(6, at, 0));
+        }
+        let mut s = server();
+        let before = doc_json(&document(&mut s));
+        let input: String = lines.iter().map(|(l, _)| format!("{l}\n")).collect();
+        let mut out = Vec::new();
+        s.serve(input.as_bytes(), &mut out).unwrap();
+        let replies: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let expected: Vec<&Value> = lines.iter().map(|(_, want)| want).filter(|w| !w.is_null()).collect();
+        prop_assert_eq!(replies.len(), expected.len(), "one reply per answered line: {:?}", &expected);
+        for (reply, want) in replies.iter().zip(expected) {
+            match want {
+                Value::String(kind) => {
+                    prop_assert_eq!(reply["result"]["isError"].as_bool().unwrap_or(false), kind == "tool error", "{}", reply);
+                    prop_assert!(reply.get("error").is_none(), "{}", reply);
+                }
+                Value::Number(n) if n.as_i64() == Some(-32600) => prop_assert_eq!(&reply["error"]["code"], want, "{}", reply),
+                _ => prop_assert_eq!(reply.as_array().map(Vec::len), want.as_u64().map(|n| n as usize), "{}", reply),
+            }
+        }
+        prop_assert!(!s.is_initialized(), "a notification without the envelope initialized the server");
+        prop_assert_eq!(doc_json(&document(&mut s)), before, "a refused or read-only line changed the document");
+    }
+}
+
 #[test]
 fn resources_are_json() {
     let mut s = server();
@@ -226,8 +335,16 @@ fn resources_are_json() {
     let list = rpc(&mut s, 2, "resources/list", json!({}));
     for r in list["result"]["resources"].as_array().unwrap() {
         let v = rpc(&mut s, 3, "resources/read", json!({"uri": r["uri"]}));
-        let text = v["result"]["contents"][0]["text"].as_str().unwrap();
-        serde_json::from_str::<Value>(text).unwrap();
+        let content = &v["result"]["contents"][0];
+        assert_eq!(content["mimeType"], r["mimeType"], "{}", r["uri"]);
+        assert_eq!(content["uri"], r["uri"]);
+        let text = content["text"].as_str().unwrap();
+        if r["mimeType"] == "application/json" {
+            serde_json::from_str::<Value>(text).unwrap();
+        } else {
+            assert_eq!(r["mimeType"], "text/markdown; charset=utf-8", "{}", r["uri"]);
+            assert!(text.starts_with("# ") && text.ends_with('\n'), "{}", r["uri"]);
+        }
     }
 }
 
@@ -497,7 +614,7 @@ proptest! {
         let mut local = vectorcraft_engine::Session::new();
         let created = &d_remote["metadata"]["created"];
         vectorcraft_testkit::fixtures::exec(&mut local, "file.new", json!({"width": 612, "height": 792, "created": created}));
-        let d_local = doc_json(&local.doc().unwrap().doc);
+        let d_local = doc_json(&local_document(&local));
         prop_assume!(d_remote == d_local);
         for op in &ops {
             let (id, params) = op.command(&local);
@@ -508,7 +625,7 @@ proptest! {
         }
         let got = document(&mut srv);
         check_document(&got).map_err(TestCaseError::fail)?;
-        { let (g, l) = (doc_json(&got), doc_json(&local.doc().unwrap().doc)); // 1e-12: JSON text round trips aren't bit-exact (serde_json without float_roundtrip; see
+        { let (g, l) = (doc_json(&got), doc_json(&local_document(&local))); // 1e-12: JSON text round trips aren't bit-exact (serde_json without float_roundtrip; see
         // crates/format/tests/prop_format.rs::bug_f64_bit_exact_roundtrip).
         prop_assert!(vectorcraft_testkit::invariants::json_approx_eq(&g, &l, 1e-12), "MCP and local sessions diverged: {}", vectorcraft_testkit::invariants::first_diff(&l, &g, "$")); }
     }
@@ -552,4 +669,66 @@ fn tools_never_leave_interactions_open() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+    /// Requests mixed with `notifications/cancelled` (for ids that are queued, running, finished,
+    /// unknown or junk) read from one stream: the server ends, every request nobody cancelled is
+    /// answered exactly once, a cancelled one at most once, nothing is answered that wasn't asked,
+    /// replies keep the order of the requests, and the document stays valid.
+    #[test]
+    fn cancellation_never_loses_or_duplicates_an_answer(
+        steps in prop::collection::vec((0u8..6, 0u64..10), 1..40),
+    ) {
+        let mut input = String::new();
+        let mut asked: Vec<u64> = vec![];
+        let mut cancelled: Vec<u64> = vec![];
+        for (i, &(kind, n)) in steps.iter().enumerate() {
+            let id = i as u64 + 1;
+            let line = match kind {
+                0 => json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+                1 => json!({"jsonrpc": "2.0", "id": id, "method": "tools/list"}),
+                2 => json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "draw_shape", "arguments": {"shape": "rectangle", "x": 1, "y": 2, "width": 30, "height": 20}}}),
+                3 => json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "command_run", "arguments": {"id": "select.all"}}, "_meta": {"progressToken": id}}),
+                // A cancel for an id that may be queued, finished or never asked.
+                4 => {
+                    let target = n.min(id.saturating_sub(1)).max(1);
+                    cancelled.push(target);
+                    input.push_str(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": target}})));
+                    continue;
+                }
+                // Junk cancels never take anything with them.
+                _ => {
+                    let junk = [json!(null), json!([1]), json!({"a": 1}), json!("nope"), json!(1.5), json!(-1)];
+                    input.push_str(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": junk[n as usize % junk.len()]}})));
+                    continue;
+                }
+            };
+            asked.push(id);
+            input.push_str(&format!("{line}\n"));
+        }
+        let mut s = server();
+        let mut out = Vec::new();
+        s.serve(input.as_bytes(), &mut out).unwrap();
+        let ids: Vec<u64> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|v| v.get("method").is_none())
+            .map(|v| v["id"].as_u64().unwrap())
+            .collect();
+        // test-lint: allow all-unguarded steps of cancels alone ask for no answer, and one answer is in order
+        prop_assert!(ids.windows(2).all(|w| w[0] < w[1]), "answered once each, in request order: {:?}", ids);
+        for id in &asked {
+            if !cancelled.contains(id) {
+                prop_assert!(ids.contains(id), "request {} was never answered: {:?}", id, ids);
+            }
+        }
+        for id in &ids {
+            prop_assert!(asked.contains(id), "answer to a request nobody made: {}", id);
+        }
+        check_document(&document(&mut s)).unwrap();
+    }
 }
